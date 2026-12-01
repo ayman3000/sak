@@ -21,6 +21,7 @@ struct Commands {
         ("/notes", "show the project notes sak loaded"),
         ("/effort [level]", "how hard a thinking model thinks: none to max (no level: pick)"),
         ("/jobs [stop N|all]", "servers started in the background; stop one or all"),
+        ("/talk", "who is in this folder's room (with --talk)"),
         ("/yes", "toggle auto-approve for edits and shell commands"),
         ("/usage", "tokens and tool calls so far"),
         ("/save [name]", "save this conversation"),
@@ -34,7 +35,7 @@ struct Commands {
     /// must leave alone when Enter is pressed.
     static let known: Set<String> = [
         "/help", "/?", "/model", "/m", "/models", "/provider", "/p", "/providers", "/tools", "/mcp", "/skills",
-        "/notes", "/effort", "/jobs", "/yes", "/auto", "/usage", "/cost", "/save", "/resume", "/load", "/clear", "/reset", "/new",
+        "/notes", "/effort", "/jobs", "/talk", "/yes", "/auto", "/usage", "/cost", "/save", "/resume", "/load", "/clear", "/reset", "/new",
         "/exit", "/quit", "/q",
     ]
 
@@ -55,6 +56,12 @@ struct Commands {
         case "notes": showNotes()
         case "effort": await effort(args)
         case "jobs": await jobs(args)
+        case "talk":
+            if let member = session.options.talk {
+                console.out(console.styled(member.roomLine(), .dim))
+            } else {
+                console.out("Not in a room: start sak with --talk --name NAME (see `sak talk --help`).")
+            }
         case "yes", "auto": await toggleAutoApprove()
         case "usage", "cost": await showUsage()
         case "save": await save(args)

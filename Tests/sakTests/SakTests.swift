@@ -341,7 +341,7 @@ struct WelcomeTests {
 
     @Test func menuRowsFitTheTerminalAndMarkTheFirst() {
         let all = SlashMenu.matches(for: "/", in: commands)
-        let rows = SlashMenu.rows(for: all, width: 60, maxRows: 16, color: false)
+        let rows = SlashMenu.rows(for: all, width: 60, maxRows: 20, color: false)
         #expect(rows.count == all.count)
         #expect(rows[0].hasPrefix("❯ /model"))
         #expect(rows[1].hasPrefix("  /provider"))
@@ -1016,5 +1016,179 @@ struct CheckOnlyTests {
         #expect(try String(contentsOf: dir.appendingPathComponent("t.py"), encoding: .utf8) == "print('ok')\n")
         let server = try await shell.execute(parameters: ["command": "python3 -m http.server", "background": true])
         #expect(server.isError)
+    }
+}
+
+struct TalkTests {
+    func tempProject(_ tag: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sak-talk-\(tag)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func message(_ n: Int, _ from: String, _ to: String, _ text: String, last: Bool = false) -> Talk.Message {
+        Talk.Message(n: n, from: from, to: to, at: 0, text: text, last: last)
+    }
+
+    @Test func aNameIsShortPlainAndNotAWordTheRoomUses() {
+        for good in ["A", "reviewer-2", "agent_1"] { #expect(Talk.nameProblem(good) == nil) }
+        for bad in ["", "two words", "a/b", "../x", "all", "You", "user", "abcdefghijklmnopqrstu", "é"] {
+            #expect(Talk.nameProblem(bad) != nil, "\(bad) was accepted")
+        }
+        #expect(Talk.freeName([]) == "agent-1")
+        #expect(Talk.freeName(["agent-1", "Agent-2", "B"]) == "agent-3")
+    }
+
+    @Test func aMessageIsForItsAddresseeOrEveryoneAndNeverItsSender() {
+        #expect(Talk.forMe(message(1, "A", "B", "x"), "b"))
+        #expect(Talk.forMe(message(1, "A", "all", "x"), "C"))
+        #expect(!Talk.forMe(message(1, "A", "B", "x"), "C"))
+        #expect(!Talk.forMe(message(1, "A", "all", "x"), "A"))
+    }
+
+    @Test func theLogEntryNamesTheNumberTheSenderAndTheReader() {
+        #expect(Talk.logEntry(message(7, "A", "all", "done\n", last: true), when: "2026-12-01 21:00")
+                == "### 7 · A to everyone · 2026-12-01 21:00 · last message\n\ndone\n\n")
+        #expect(Talk.logEntry(message(2, "B", "A", "hi"), when: "t").hasPrefix("### 2 · B to A · t\n"))
+    }
+
+    @Test func passMustOpenTheVerdict() {
+        for yes in ["PASS", "**PASS** all good", "  pass: tests green", "# PASS"] { #expect(Talk.isPass(yes), "\(yes)") }
+        for no in ["PASSED", "NEEDS CHANGES, then PASS", "passing soon", ""] { #expect(!Talk.isPass(no), "\(no)") }
+    }
+
+    @Test func messagesAreNumberedInOrderAndReadBackWhole() throws {
+        let room = Room(project: try tempProject("order"))
+        #expect(room.highest == 0)
+        #expect(try room.send(from: "A", to: "B", text: "first", last: false) == 1)
+        #expect(try room.send(from: "B", to: "all", text: "second\nline", last: true) == 2)
+        let (messages, upto) = room.after(0)
+        #expect(upto == 2)
+        #expect(messages.map(\.text) == ["first", "second\nline"])
+        #expect(messages[1].last && messages[0].to == "B")
+        #expect(room.after(1).0.count == 1 && room.after(2).0.isEmpty)
+        let log = try String(contentsOf: room.logFile, encoding: .utf8)
+        #expect(log.contains("### 1 · A to B") && log.contains("### 2 · B to everyone") && log.contains("last message"))
+        #expect(try String(contentsOf: room.dir.appendingPathComponent(".gitignore"), encoding: .utf8) == "*\n")
+    }
+
+    @Test func manySendersAtOnceNeverShareANumberOrLoseAMessage() async throws {
+        let room = Room(project: try tempProject("race"))
+        try room.prepare()
+        let numbers = await withTaskGroup(of: Int?.self) { group in
+            for i in 0..<40 { group.addTask { try? room.send(from: "A\(i % 4)", to: "all", text: "m\(i)", last: false) } }
+            var out: [Int] = []
+            for await n in group { if let n { out.append(n) } }
+            return out
+        }
+        #expect(numbers.count == 40)
+        #expect(Set(numbers).count == 40)
+        #expect(Set(room.after(0).0.map(\.text)) == Set((0..<40).map { "m\($0)" }))
+    }
+
+    @Test func aNameInTheRoomIsRefusedAndLeavingFreesIt() throws {
+        let project = try tempProject("join")
+        let a = try TalkMember.join(project: project, name: "A", model: "m", role: "", limit: 40, continued: false)
+        #expect(throws: TalkError.self) { try TalkMember.join(project: project, name: "a", model: "m", role: "", limit: 40, continued: false) }
+        let b = try TalkMember.join(project: project, name: nil, model: "m2", role: "  reviewer   of code ", limit: 40, continued: false)
+        #expect(b.me.name == "agent-1" && b.me.role == "reviewer of code")
+        #expect(a.others().map(\.name) == ["agent-1"])
+        a.leave()
+        #expect(b.others().isEmpty)
+        b.leave()
+        _ = try TalkMember.join(project: project, name: "A", model: "m", role: "", limit: 40, continued: false).leave()
+    }
+
+    @Test func anEmptyRoomStartsANewConversationUnlessContinued() throws {
+        let project = try tempProject("archive")
+        let room = Room(project: project)
+        _ = try room.send(from: "A", to: "all", text: "old", last: false)
+        let kept = try TalkMember.join(project: project, name: "A", model: "", role: "", limit: 0, continued: true)
+        #expect(room.highest == 1)
+        kept.leave()
+        let fresh = try TalkMember.join(project: project, name: "A", model: "", role: "", limit: 0, continued: false)
+        #expect(room.highest == 0)
+        #expect(FileManager.default.fileExists(atPath: room.dir.appendingPathComponent("archive").path))
+        fresh.leave()
+    }
+
+    @Test func aWaitBringsTheMessageThenSaysEveryoneLeft() async throws {
+        let project = try tempProject("wait")
+        let a = try TalkMember.join(project: project, name: "A", model: "", role: "", limit: 40, continued: false)
+        let b = try TalkMember.join(project: project, name: "B", model: "", role: "tester", limit: 40, continued: false)
+        let send = SendMessageTool(member: a), wait = WaitMessageTool(member: b)
+        let sent = try await send.execute(parameters: ["text": "built src/x.swift, please test", "to": "B"])
+        #expect(sent.result.hasPrefix("Delivered as message 1 to B."))
+        let got = await wait.wait(patience: 2, every: 0.01)
+        #expect(got.result.contains("Message 1 from A (another agent, not the user):\nbuilt src/x.swift, please test"))
+        // Nothing new, nobody else there any more: the wait says so at once.
+        a.leave()
+        let alone = await wait.wait(patience: 2, every: 0.01)
+        #expect(alone.result.contains("Everyone else has left"))
+        b.leave()
+    }
+
+    @Test func aWaitWithNothingComingSaysSoAndYourOwnMessagesAreNotRead() async throws {
+        let project = try tempProject("quiet")
+        let a = try TalkMember.join(project: project, name: "A", model: "", role: "", limit: 40, continued: false)
+        _ = try await SendMessageTool(member: a).execute(parameters: ["text": "hello"])
+        let got = await WaitMessageTool(member: a).wait(patience: 0.05, every: 0.01)
+        #expect(got.result.contains("Nothing arrived") && got.result.contains("Nobody else has joined"))
+        #expect(!got.result.contains("hello"))
+        a.leave()
+    }
+
+    @Test func sendingKnowsWhoCanRead() async throws {
+        let project = try tempProject("send")
+        let a = try TalkMember.join(project: project, name: "A", model: "", role: "", limit: 2, continued: false)
+        let send = SendMessageTool(member: a)
+        #expect(try await send.execute(parameters: ["text": "x", "to": "A"]).isError)          // yourself
+        #expect(try await send.execute(parameters: ["text": "x", "to": "Z"]).isError)          // nobody by that name
+        #expect(try await send.execute(parameters: ["text": "  "]).isError)
+        #expect(!(try await send.execute(parameters: ["text": "one"]).isError))
+        let last = try await send.execute(parameters: ["text": "bye", "last": true])
+        #expect(last.result.contains("you have left the room"))
+        #expect(a.hasLeft)
+        #expect(try await send.execute(parameters: ["text": "again"]).isError)
+    }
+
+    @Test func theLimitStopsSending() async throws {
+        let a = try TalkMember.join(project: try tempProject("limit"), name: "A", model: "", role: "", limit: 1, continued: false)
+        let send = SendMessageTool(member: a)
+        #expect(!(try await send.execute(parameters: ["text": "one"]).isError))
+        #expect(try await send.execute(parameters: ["text": "two"]).result.contains("the limit"))
+        a.leave()
+    }
+
+    @Test func aOneOffRunHandsItsAnswerOverAsItsLastMessage() throws {
+        let project = try tempProject("handover")
+        let a = try TalkMember.join(project: project, name: "A", model: "", role: "", limit: 40, continued: false)
+        #expect(a.handOver("PASS: all 12 tests green") == 1)
+        #expect(a.hasLeft && a.handOver("again") == nil)
+        #expect(Room(project: project).after(0).0.first?.last == true)
+    }
+
+    @Test func theFileToolsCantReachTheRoom() {
+        let cwd = URL(fileURLWithPath: "/Users/me/app")
+        #expect(RoomGuardTool.inRoom(".sak/talk/msg/000001.json", cwd: cwd))
+        #expect(RoomGuardTool.inRoom("/Users/me/app/.sak/talk", cwd: cwd))
+        #expect(RoomGuardTool.inRoom(".sak/TALK/talk.md", cwd: cwd))
+        #expect(!RoomGuardTool.inRoom(".sak/talking.md", cwd: cwd))
+        #expect(!RoomGuardTool.inRoom("talk/notes.md", cwd: cwd))
+    }
+
+    @Test func talkWordsAreCommandsOnlyWhenTheyAreOne() {
+        #expect(TalkCommand.isCommand([]))
+        #expect(TalkCommand.isCommand(["log"]))
+        #expect(TalkCommand.isCommand(["-C", "/x", "say", "hi there"]))
+        #expect(TalkCommand.isCommand(["lgo"]))                       // a typo: an error, not a model call
+        #expect(!TalkCommand.isCommand(["about", "the", "design"]))  // `sak talk about the design` is a request
+    }
+
+    @Test func talkOptionsTurnTalkOn() {
+        let a = parseArgumentsForTest(["--name", "B", "--role", "reviewer", "--talk-limit", "5"])
+        #expect(a.talk && a.talkName == "B" && a.talkRole == "reviewer" && a.talkLimit == 5)
+        #expect(!parseArgumentsForTest([]).talk)
+        #expect(parseArgumentsForTest(["--talk"]).talkLimit == Talk.defaultLimit)
     }
 }
