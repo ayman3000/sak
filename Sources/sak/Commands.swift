@@ -22,7 +22,7 @@ struct Commands {
         ("/effort [level]", "how hard a thinking model thinks: none to max (no level: pick)"),
         ("/jobs [stop N|all]", "servers started in the background; stop one or all"),
         ("/talk", "who is in this folder's room (with --talk)"),
-        ("/yes", "toggle auto-approve for edits and shell commands"),
+        ("/yes [on|off]", "auto-approve edits and shell commands; off also forgets every \"always\""),
         ("/usage", "tokens and tool calls so far"),
         ("/save [name]", "save this conversation"),
         ("/resume [name]", "load a saved conversation (no name: list them)"),
@@ -62,7 +62,7 @@ struct Commands {
             } else {
                 console.out("Not in a room: start sak with --talk --name NAME (see `sak talk --help`).")
             }
-        case "yes", "auto": await toggleAutoApprove()
+        case "yes", "auto": await toggleAutoApprove(args)
         case "usage", "cost": await showUsage()
         case "save": await save(args)
         case "resume", "load": await resume(args)
@@ -390,12 +390,16 @@ struct Commands {
         }
     }
 
-    private func toggleAutoApprove() async {
-        let on = !session.options.autoApprove
+    /// /yes toggles auto mode; /yes on and /yes off set it. Turning it off
+    /// also forgets every "always" answer (a, s, A), so sak asks again.
+    private func toggleAutoApprove(_ args: String) async {
+        let word = args.trimmingCharacters(in: .whitespaces).lowercased()
+        let on = word == "on" ? true : word == "off" ? false : !session.options.autoApprove
         await session.setAutoApprove(on)
+        if !on { session.approvals.forgetAll() }
         console.out(on
             ? console.styled("Auto-approve ON: edits and shell commands run without asking.", .yellow)
-            : "Auto-approve off: sak asks before edits and shell commands.")
+            : "Auto-approve off: sak asks before edits and shell commands, including what you said \"always\" to.")
     }
 
     private func showUsage() async {
@@ -425,7 +429,7 @@ struct Commands {
     private func save(_ args: String) async {
         let name = args.isEmpty ? SavedSessions.defaultName(for: session.cwd) : args
         do {
-            try await SavedSessions.save(session.agent, name: name)
+            try await session.saveChat(name: name)
             console.out("Saved as \(console.styled(name, .bold)). Resume with /resume \(name) or sak -c.")
         } catch {
             console.out(console.styled("Couldn't save: \(error)", .yellow))
@@ -439,9 +443,11 @@ struct Commands {
             for name in names { console.out("  \(name)") }
             return
         }
-        if await SavedSessions.load(into: session.agent, name: args) {
+        let (found, line) = await session.continueChat(name: args)
+        if found {
             let count = session.agent.conversation.allMessages().filter { $0.role != .system }.count
             console.out("Resumed \(console.styled(args, .bold)) (\(count) messages).")
+            if let line { console.out(console.styled(line, .yellow)) }
         } else {
             console.out(console.styled("No saved conversation named \(args).", .yellow))
         }

@@ -178,7 +178,7 @@ Type `/` and a menu of commands opens under the prompt. It narrows as you type:
 | `/tools` · `/mcp` · `/skills` · `/notes` | what the agent can use and knows |
 | `/effort` · `/effort high` | how hard a thinking model thinks: pick from a list, or name `none` … `max` (`default`: the model's own); the conversation is kept |
 | `/jobs` · `/jobs stop 1` · `/jobs stop all` | servers the agent started in the background: list them, stop one (and what it started) or all |
-| `/yes` | toggle auto-approve for edits and shell commands |
+| `/yes [on\|off]` | auto-approve edits and shell commands; `/yes off` also forgets every "always" answer |
 | `/usage` | tokens and tool calls so far |
 | `/save` · `/resume` | save and reload conversations |
 | `/clear` · `/help` · `/exit` | fresh conversation · this list · quit |
@@ -281,6 +281,7 @@ git diff --cached | sak --read-only -q "Reply BLOCK and the reason if this diff 
 | `SAK_PROVIDER` · `SAK_MODEL` | the default provider and model |
 | `OLLAMA_HOST` | an Ollama server that isn't `localhost:11434` |
 | `SAK_AUTO=1` | auto mode for every run, same as `-y` — for a tool that drives `sak` and can't answer prompts |
+| `SAK_ALLOW_HOURS` | how long `sak -c` keeps what you allowed with `a`, `s` or `A` (default 24; 0: always ask again) |
 | `SAK_NASEEM=0` | don't read Naseem's notes, skills and MCP servers |
 | `SAK_CONFIG_DIR` | use another folder than `~/.config/sak` (`.env`, `mcp.json`, skills, sessions, set-aside tool output) |
 
@@ -324,7 +325,7 @@ Then give each its own request, as in any chat: "Fix the failing test, send Chec
 ## Safety
 
 - File tools only reach the folder you started `sak` in (paths are resolved, symlinks included, before the check).
-- Shell commands can reach anything your user can — that is why each one asks first, unless you pass `-y` or turn on `/yes`. Edits and MCP tools that change things ask too. At the prompt: `y` once, `a` always for that tool, `s` for every tool of that MCP server, `A` for everything, all for this session.
+- Shell commands can reach anything your user can — that is why each one asks first, unless you pass `-y` or turn on `/yes`. Edits and MCP tools that change things ask too. At the prompt: `y` once, `a` always for that tool, `s` for every tool of that MCP server, `A` for everything, all for this chat. They're saved with the chat (in `~/.config/sak/allowed`, readable by you only), so `sak -c` and `/resume` don't ask for the same things again: sak says in one line what is still allowed. They last 24 hours from the first one you gave; after that a continued chat says so and asks again. `SAK_ALLOW_HOURS=72` sets another length, `0` makes a continued chat always ask, and `/yes off` forgets them at once. A new chat always starts by asking. From rak.
 - `--read-only` has no edit or shell tools at all; `--check-only` adds a shell that can't write the project.
 
 ## Works with Naseem

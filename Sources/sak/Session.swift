@@ -140,9 +140,25 @@ final class Approvals: @unchecked Sendable {
     func isAllowed(tool: String, server: String?) -> Bool {
         lock.withLock { everything || tools.contains(tool) || (server.map { servers.contains($0) } ?? false) }
     }
-    func allow(tool: String) { _ = lock.withLock { tools.insert(tool) } }
-    func allow(server: String) { _ = lock.withLock { servers.insert(server) } }
-    func allowEverything() { lock.withLock { everything = true } }
+    func allow(tool: String) { lock.withLock { stamp(); tools.insert(tool) } }
+    func allow(server: String) { lock.withLock { stamp(); servers.insert(server) } }
+    func allowEverything() { lock.withLock { stamp(); everything = true } }
+
+    /// When the first "always" was given: a continued chat keeps them for
+    /// SAK_ALLOW_HOURS after that (Allowed.swift).
+    private var since = 0
+    private func stamp() { if since == 0 { since = Int(Date().timeIntervalSince1970) } }
+
+    /// What is allowed now, to save with the chat.
+    var granted: Granted { lock.withLock { Granted(everything: everything, tools: tools, servers: servers, since: since) } }
+
+    /// A continued chat's approvals replace this one's.
+    func restore(_ granted: Granted) {
+        lock.withLock { (everything, tools, servers, since) = (granted.everything, granted.tools, granted.servers, granted.since) }
+    }
+
+    /// Asking again for everything ("/yes off").
+    func forgetAll() { restore(Granted()) }
 }
 
 /// The Markdown renderer for one request, shared between the task that
@@ -267,6 +283,23 @@ final class Session {
     }
 
     func clearConversation() { agent.conversation.replaceNonSystemMessages([]) }
+
+    /// Saves the chat and, beside it, what was allowed in it.
+    func saveChat(name: String) async throws {
+        try await SavedSessions.save(agent, name: name)
+        AllowedStore.save(approvals.granted, name: name)
+    }
+
+    /// Loads a saved chat and what was allowed in it, for SAK_ALLOW_HOURS
+    /// after the first "always" (Allowed.swift). False when there is no such
+    /// chat; `line` says what is still allowed, or that it ran out.
+    func continueChat(name: String) async -> (found: Bool, line: String?) {
+        guard await SavedSessions.load(into: agent, name: name) else { return (false, nil) }
+        let (kept, line) = AllowedStore.load(name: name)
+            .onContinue(now: Int(Date().timeIntervalSince1970), limit: Granted.hours(settings["SAK_ALLOW_HOURS"]))
+        approvals.restore(kept)
+        return (true, line)
+    }
 
     // MARK: - Running
 
