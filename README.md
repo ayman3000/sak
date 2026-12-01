@@ -2,14 +2,14 @@
 
 <p>
   <img src="https://img.shields.io/badge/status-alpha-yellow" alt="Alpha">
-  <img src="https://img.shields.io/badge/macOS-14%2B-blue" alt="macOS 14+">
+  <img src="https://img.shields.io/badge/macOS-15%2B-blue" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Swift-6.2-orange" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
 </p>
 
 **A lightweight coding agent for your terminal, written in Swift.** Reads your code, fixes bugs, runs tests and automates dev tasks with the model you choose — asking before it changes anything. Chat with it, pipe into it, or run it in CI.
 
-Built on [SwiftAgentKit](https://github.com/ayman3000/SwiftAgentKit), the open-source engine behind [Naseem](https://naseemformac.com), the AI agent for Mac — about 2,700 lines on top of it.
+Built on [SwiftAgentKit](https://github.com/ayman3000/SwiftAgentKit), the open-source engine behind [Naseem](https://naseemformac.com), the AI agent for Mac — about 4,800 lines on top of it.
 
 > **Want it in a Mac app?** [Naseem](https://naseemformac.com) is the full desktop agent: it works in your projects, files and apps, and has memory and skills. Naseem Pro adds the iOS Simulator, Mac app control, sub-agents and a reviewer. `sak` and Naseem share project notes and skills, so you can switch between the terminal and the app at any time. [See how they work together ↓](#works-with-naseem)
 
@@ -69,18 +69,23 @@ Fixed. The DateParser used hh:mm (12-hour clock), so 14:30 couldn't be parsed. C
 ## What it does
 
 - **Reads and changes code in one folder**: lists, searches and reads files, edits them in place (search-and-replace, never a rewrite you didn't see), writes new ones, runs build and test commands, fetches web pages, and searches the web with a Tavily key. File tools can't leave the folder you started in.
+- **Finds its way in big projects and keeps a plan**: `code_map` lists every source file with the functions, types and classes it defines and their lines (Swift, Rust, Python, JS/TS, Go, Kotlin, Java, C#, Dart, Ruby, PHP), so the agent reads only the lines it needs. `todo` keeps a task list you see update as it works; if it says it's done with steps still open, sak sends it back once to finish them or say why not.
+- **Sub-agents that do the work**: `delegate` hands work to helper agents with a fresh context; only their answers come back. Read-only helpers research (several questions side by side). A writing helper owns paths (`"writes": ["backend"]`): it can read the whole project but edit only there, and its shell commands run under macOS's `sandbox-exec`, so a write anywhere else in the project fails. Several writers run at the same time, one for `frontend/` and one for `backend/`, and two can't own overlapping paths. Their edits and commands ask like the agent's own, and each prints one line when it finishes: `✓ [backend] done · 1 file changed · ran 1 command · 5 tool calls · backend/prices.py · python3 test_prices.py ✓`. To be sure of helpers, ask for them ("use sub-agents: one for frontend/, one for backend/"). From rak.
+- **Long chats**: long work keeps its context the way Naseem's does (SwiftAgentKit's ContextManager): finished tool output is set aside, readable again by id (`artifact_read`), and when a chat nears the model's window its older part becomes one summary, with the task list kept word for word.
+- **Servers in the background**: the agent can start a dev server and keep working; `/jobs` lists and stops them, and a chat that ends with some still running asks first.
 - **Asks before anything that changes something** — an edit, a shell command, an MCP tool that acts. Reads never ask. One keystroke approves a tool, a whole MCP server, or everything for the session.
+- **Folder trust**: a cloned repository's own `.sak/mcp.json` (MCP servers are programs sak starts) and sak settings in its `.env` (`SAK_AUTO=1`, `OLLAMA_HOST`, keys) wait until you say you trust that folder — asked once, in a terminal, and remembered in `~/.config/sak/trusted`. Without a terminal they're left out, and sak says so; `--trust` uses them for one run.
 - **Works with your MCP servers**: a browser (chrome-devtools), a database, a docs server — from `mcp.json` or, if you use Naseem, the servers you already set up there.
-- **Any model you have**: Ollama (local or cloud), Anthropic, OpenAI, Gemini, OpenRouter; switch mid-conversation and keep the context.
+- **Any model you have**: fifteen providers, the same as rak's — Ollama (local or cloud), Anthropic, OpenAI, Gemini, OpenRouter, Hugging Face, Groq, DeepSeek, Mistral, Z.ai (and its GLM Coding Plan), and LM Studio, llama.cpp or vLLM on your Mac; switch mid-conversation and keep the context.
 - **Runs unattended**: one request from a script or CI, JSON out, exit codes that mean something; `--read-only` for reviews, `--auto` for pipelines you trust.
 - **Remembers per folder**: `sak -c` continues the last conversation in this folder; with Naseem it shares project notes and skills.
 
 ## Why a terminal agent
 
 - **Where the work already is.** Build output, test failures, git — pipe them straight in: `swift test 2>&1 | sak "why does this fail?"`. No copy-paste into a chat window.
-- **Small prompts, fast turns.** sak sends the model a short system prompt, seven tool schemas and the files it actually read — not a transcript of everything. On the same tasks and the same model, that was a third to a quarter of the tokens of the larger agents and correspondingly faster (see *Measured*).
+- **Small prompts, fast turns.** sak sends the model a short system prompt, about ten tool schemas and the files it actually read — not a transcript of everything. On the same tasks and the same model, that was a third to a quarter of the tokens of the larger agents and correspondingly faster (see *Measured*).
 - **Scriptable.** It composes like any Unix tool: pre-commit hooks, CI steps, a nightly review, or another agent calling it.
-- **Readable.** About 2,700 lines of Swift on a public engine: you can see exactly what runs in your folder.
+- **Readable.** About 4,800 lines of Swift on a public engine: you can see exactly what runs in your folder.
 
 ## Use cases
 
@@ -95,7 +100,7 @@ Not (yet) a good fit: a multi-day refactor across a large codebase, work that ne
 
 ## Install
 
-Requires macOS 14+ and Swift 6.2 (Xcode 26).
+Requires macOS 15+ and Swift 6.2 (Xcode 26).
 
 ```bash
 git clone https://github.com/ayman3000/sak.git
@@ -125,15 +130,21 @@ sak -c                                # continue this folder's last chat
 
 | Option | What it does |
 |---|---|
-| `-P`, `--provider <name>` | use a provider: `ollama`, `anthropic`, `openai`, `gemini`, `openrouter` |
+| `-P`, `--provider <name>` | use a provider (see *Providers* below); one with no default model needs `-m`, or offers its list in a chat |
 | `-m`, `--model <name>` | use a model |
 | `-r`, `--read-only` | no edit or shell tools |
+| `--tools <list>` | only these tools, comma-separated (`read_file,code_map`); `none` for just the model |
+| `--no-mcp` | don't start any MCP servers (`mcp.json` or Naseem's) for this run |
+| `-C`, `--cwd <dir>` | work in another folder, as if sak were started there |
+| `--effort <level>` | reasoning effort for a model that thinks: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `--context <n>` | the model's context window in tokens, when sak's guess is wrong |
 | `-y`, `--yes`, `--auto` | auto mode: edits, shell commands and MCP tools run without asking (`SAK_AUTO=1` in `.env` does the same for every run) |
 | `-c`, `--continue` | continue this folder's last chat |
 | `--json` | print one JSON result (for scripts) |
 | `-q`, `--quiet` | print only the answer, no progress |
-| `--turns <n>` | the maximum number of agent turns per request (default 30) |
-| `-v`, `--version` · `-h`, `--help` | version · help |
+| `--max-turns <n>` | model calls allowed per request (default 30; `0` for no limit); `--turns` is the same |
+| `--trust` | use this folder's own `.env` settings and `.sak/mcp.json` for this run without asking |
+| `-v`, `-V`, `--version` · `-h`, `--help` | version · help |
 
 ### In the chat
 
@@ -141,7 +152,7 @@ Type `/` and a menu of commands opens under the prompt. It narrows as you type:
 
 ```
 ❯ /p
-❯ /provider [name] [model]  switch provider: ollama, anthropic, openai, gemini, openrouter
+❯ /provider [name] [model]  show or switch the provider (no name: pick from a list)
   /providers                list providers and which ones have a key
   /mcp                      the MCP servers from mcp.json and their tools
   /help                     this list
@@ -156,11 +167,14 @@ Type `/` and a menu of commands opens under the prompt. It narrows as you type:
 
 | Command | What it does |
 |---|---|
-| `/model` | show the model and pick another from a numbered list |
+| `/model` | show the model and pick another from the provider's list: ↑/↓ move, Enter picks, Esc cancels, typing narrows it (Enter on a name it doesn't list uses that name) |
 | `/model claude-opus-5-5` | switch model by name |
-| `/provider anthropic` | switch provider: `ollama`, `anthropic`, `openai`, `gemini`, `openrouter` |
+| `/provider` | pick a provider from a list that says whether each one's key is set; sak switches to the model you last used there |
+| `/provider anthropic` | switch provider by name (see *Providers* below) |
 | `/providers` | which providers are ready, and which need a key |
 | `/tools` · `/mcp` · `/skills` · `/notes` | what the agent can use and knows |
+| `/effort` · `/effort high` | how hard a thinking model thinks: pick from a list, or name `none` … `max` (`default`: the model's own); the conversation is kept |
+| `/jobs` · `/jobs stop 1` · `/jobs stop all` | servers the agent started in the background: list them, stop one (and what it started) or all |
 | `/yes` | toggle auto-approve for edits and shell commands |
 | `/usage` | tokens and tool calls so far |
 | `/save` · `/resume` | save and reload conversations |
@@ -171,6 +185,20 @@ Switching model keeps the conversation, so you can plan with one model and finis
 Above each prompt, a line shows the model, how full the context window is (the bar turns yellow at 60% and red at 85%), the folder and branch, and the mode.
 
 With no menu open, ↑/↓ go through your history; Ctrl-R searches it, Ctrl-C stops a running request, Ctrl-D quits. End a line with `\` to keep typing on the next. Text in any language works at the prompt, whatever the terminal's `LANG`.
+
+### Providers
+
+| Provider | Name | Key | Default model |
+|---|---|---|---|
+| Ollama, on this Mac or its `:cloud` models | `ollama` | none | `kimi-k2.6:cloud` |
+| Ollama's cloud, without the Ollama app | `ollama-cloud` | `OLLAMA_API_KEY` | `kimi-k2.6` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | Claude Sonnet 5 |
+| OpenAI · Gemini · OpenRouter | `openai` · `gemini` · `openrouter` | each its own | yes |
+| Hugging Face · Groq · DeepSeek · Mistral | `huggingface` · `groq` · `deepseek` · `mistral` | `HF_TOKEN` · `GROQ_API_KEY` · `DEEPSEEK_API_KEY` · `MISTRAL_API_KEY` | pick one |
+| Z.ai (GLM), incl. the Coding Plan | `zai` · `zai-coding` | `ZAI_API_KEY` | pick one |
+| LM Studio · llama.cpp · vLLM, on this Mac | `lmstudio` · `llamacpp` · `vllm` | none | pick one |
+
+"Pick one": these providers' models change often (or are whatever you loaded), so sak doesn't guess. In a chat it lists them to pick from, and remembers your pick for that provider; a one-off run needs `-m`. The last eight speak OpenAI's API at their own address. Only Ollama, Anthropic, OpenAI, Gemini and OpenRouter have been tried with real requests from sak; the others are set up from their documentation, the same as rak's.
 
 ### In scripts and CI
 
@@ -239,19 +267,19 @@ git diff --cached | sak --read-only -q "Reply BLOCK and the reason if this diff 
 
 | Key | For |
 |---|---|
-| `ANTHROPIC_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` · `OPENROUTER_API_KEY` | the cloud providers |
+| `ANTHROPIC_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` · `OPENROUTER_API_KEY` · `OLLAMA_API_KEY` · `HF_TOKEN` · `GROQ_API_KEY` · `DEEPSEEK_API_KEY` · `MISTRAL_API_KEY` · `ZAI_API_KEY` | the cloud providers, each sent only its own key |
 | `TAVILY_API_KEY` | turns on the `web_search` tool ([tavily.com](https://tavily.com), free tier) |
 | `SAK_PROVIDER` · `SAK_MODEL` | the default provider and model |
 | `OLLAMA_HOST` | an Ollama server that isn't `localhost:11434` |
 | `SAK_AUTO=1` | auto mode for every run, same as `-y` — for a tool that drives `sak` and can't answer prompts |
 | `SAK_NASEEM=0` | don't read Naseem's notes, skills and MCP servers |
-| `SAK_CONFIG_DIR` | use another folder than `~/.config/sak` (`.env`, `mcp.json`, skills, sessions) |
+| `SAK_CONFIG_DIR` | use another folder than `~/.config/sak` (`.env`, `mcp.json`, skills, sessions, set-aside tool output) |
 
 Keys from `.env` files aren't put in the environment, so a shell command the agent runs doesn't inherit them — but a shell command can still read the file, as you could. Keys you `export` in your shell are inherited like any program's environment. Keep keys in `~/.config/sak/.env` rather than a project's `.env`: the agent's file tools reach your project, not your home folder.
 
 ## MCP servers
 
-Tools from [MCP](https://modelcontextprotocol.io) servers join the agent's own. Put them in `~/.config/sak/mcp.json` (every project) or `./.sak/mcp.json` (one project), in the same shape Claude Code and Claude Desktop use, so a config can be pasted across:
+Tools from [MCP](https://modelcontextprotocol.io) servers join the agent's own. Put them in `~/.config/sak/mcp.json` (every project) or `./.sak/mcp.json` (one project, used once you trust the folder), in the same shape Claude Code and Claude Desktop use, so a config can be pasted across:
 
 ```json
 { "mcpServers": {
@@ -274,6 +302,15 @@ A tool the server marks read-only runs like `read_file`; any other asks first, l
 If you use [Naseem](https://naseemformac.com), `sak` shares what it knows:
 
 - **Project notes.** Naseem keeps `naseem/project.md`, `rules.md`, `roadmap.md` and `journal.md` in a project. `sak` follows those rules, sees the open roadmap items, and adds a line to the journal when it changed something (in Naseem's own `[build]` format, marked `sak:`) — so Naseem knows what you did in the terminal, and the other way round. A question answered leaves no entry.
+- **The project's gate.** Put a test command under `## Gate` in `naseem/rules.md` (in a fenced block, one command a line), and a request that edited files isn't done until every part of it has run after the last edit: if the model says it's done first, sak sends it back (twice at most) to run it and report the real output.
+
+  ````markdown
+  ## Gate
+  ```
+  swift build
+  swift test
+  ```
+  ````
 - **Skills.** Naseem's skills are available in `sak` too. Skills `sak` learns go to `~/.config/sak/skills`; it never changes Naseem's.
 - **MCP servers.** The servers you enabled in Naseem work in `sak` too (see [MCP servers](#mcp-servers)).
 
@@ -292,7 +329,7 @@ For the iOS Simulator, Mac app control, sub-agents and a reviewer in a real Mac 
 
 ## Build your own
 
-`sak` is about 2,700 lines of Swift on top of SwiftAgentKit, and it's meant to be read as an example of a real agent. Start at [`Sources/sak/Session.swift`](Sources/sak/Session.swift): it builds the agent, its tools and its approval prompt.
+`sak` is about 4,800 lines of Swift on top of SwiftAgentKit, and it's meant to be read as an example of a real agent. Start at [`Sources/sak/Session.swift`](Sources/sak/Session.swift): it builds the agent, its tools and its approval prompt.
 
 ```
             SwiftAgentKit            the agent loop, tools, memory, skills
@@ -327,7 +364,8 @@ On the three tasks re-run the same day on kimi, sak was 1.2–2× faster than Cl
 What it doesn't do yet, honestly:
 
 - **No plan step.** It reads, then acts; there is no plan you approve first. For a big change, ask for the plan as a question (`-r`) before asking for the change.
-- **No sandbox for shell commands.** They run as you, after you approve them (or always, with `--auto`). File tools are confined to the folder; shell commands are not.
+- **No sandbox for the agent's own shell commands.** They run as you, after you approve them (or always, with `--auto`). File tools are confined to the folder; shell commands are not. Only a writing helper's commands are sandboxed (to its paths); where `sandbox-exec` can't be applied (inside another sandbox) a writing helper gets no shell at all.
+- **A writing helper's sandbox lets build caches through** (`.build`, `__pycache__`, `.pytest_cache`, …) so its tests can run, and a `swift build` in a helper writes the shared `.build`. Running a whole-project build from two writers at once can still collide; have the main agent run the final build.
 - **Keys in `.env` are readable** by a shell command you approve, like any file. Keep keys in `~/.config/sak/.env`, not in a project.
 - **It can still touch tests you asked it to make pass** — the prompt forbids it, models sometimes do it anyway. Protected tests in a hidden copy are the real guard.
 - **One conversation per folder** with `-c`; no branching, no sharing across machines.

@@ -10,6 +10,7 @@
 
 import Foundation
 import SwiftAgentKit
+import LLMProviderKit
 
 let version = "0.3.0-alpha"
 
@@ -24,7 +25,26 @@ struct Arguments {
     var json = false
     var quiet = false
     var continueLast = false
+    var trust = false
+    /// -C: the project folder (default: where sak was started).
+    var cwd: String?
+    var noMCP = false
+    /// --tools a,b: only these tools; an empty list (--tools none) is none at all.
+    var tools: [String]?
+    var effort: LLMReasoningEffort?
+    /// --context: the model's window in tokens, when sak's guess is wrong.
+    var context: Int?
     var promptWords: [String] = []
+}
+
+/// What `--max-turns 0` (no limit) becomes: SwiftAgentKit reads 0 as "one
+/// model call, no tools", so "no limit" is a number no request reaches.
+nonisolated(unsafe) let unlimitedTurns = 100_000
+
+/// Pure — unit-tested. `--tools` as names: "none" is no tools at all.
+func toolList(_ text: String) -> [String] {
+    let names = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    return names.count == 1 && names[0].lowercased() == "none" ? [] : names
 }
 
 func usage() -> String {
@@ -37,24 +57,38 @@ func usage() -> String {
       input piped in, runs one request and exits.
 
     options:
-      -P, --provider NAME   ollama, anthropic, openai, gemini, openrouter
+      -P, --provider NAME   ollama, ollama-cloud, anthropic, openai, openrouter, huggingface,
+                            groq, deepseek, mistral, gemini, zai, zai-coding, lmstudio,
+                            llamacpp, vllm (a model with -m, or picked from a list in a chat)
       -m, --model NAME      model id (e.g. claude-opus-5-5, kimi-k2.6:cloud)
       -y, --yes, --auto     approve edits, shell commands and MCP tools without asking
                             (auto mode; SAK_AUTO=1 in .env or the environment does the same)
+      --effort LEVEL        reasoning effort: none, minimal, low, medium, high, xhigh or max
+                            (for models that think; others ignore it)
+      --context N           the model's context window in tokens, when sak's guess is wrong
       -r, --read-only       no edit or shell tools — safe for CI and reviews
+      --tools LIST          only these tools, comma-separated (read_file,search_files);
+                            none: no tools at all, just the model
+      --no-mcp              don't start the MCP servers (mcp.json, Naseem's) for this run
       -c, --continue        continue this folder's last chat
+      -C, --cwd DIR         the project folder (default: where sak was started)
       --json                print one JSON result (for scripts); progress → stderr
       -q, --quiet           no progress lines, only the answer
-      --turns N             max agent turns per request (default 30)
-      -v, --version         print the version
+      --max-turns N         model calls allowed per request (default 30; 0: no limit).
+                            --turns N is the same
+      --trust               use this folder's own .env settings and .sak/mcp.json for
+                            this run without asking (a new folder is asked once, in a terminal)
+      -v, -V, --version     print the version
       -h, --help            this help
 
     exit codes:
       0 done · 1 error · 2 bad usage or missing key · 3 a tool needed approval
       and was denied · 4 hit the turn limit · 130 stopped with Ctrl-C
 
-    settings: ~/.config/sak/.env (or ./.env) — ANTHROPIC_API_KEY, OPENAI_API_KEY,
-    GEMINI_API_KEY, OPENROUTER_API_KEY, TAVILY_API_KEY, SAK_PROVIDER, SAK_MODEL, OLLAMA_HOST
+    settings: ~/.config/sak/.env (or ./.env) — each provider's own key (ANTHROPIC_API_KEY,
+    OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, OLLAMA_API_KEY, HF_TOKEN,
+    GROQ_API_KEY, DEEPSEEK_API_KEY, MISTRAL_API_KEY, ZAI_API_KEY), TAVILY_API_KEY,
+    SAK_PROVIDER, SAK_MODEL, OLLAMA_HOST
     """
 }
 
@@ -63,29 +97,50 @@ func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
+/// A mistake on the command line: said, with where to look, and exit 2.
+func usageError(_ message: String) -> Never {
+    fail("\(message)\nTry `sak --help`.")
+}
+
 func parseArguments(_ argv: [String] = Array(CommandLine.arguments.dropFirst())) -> Arguments {
     var parsed = Arguments()
     var args = argv[...]
     while let arg = args.popFirst() {
         switch arg {
         case "-P", "--provider":
-            guard let value = args.popFirst() else { fail("--provider needs a name") }
+            guard let value = args.popFirst() else { usageError("--provider needs a name") }
             guard let kind = ProviderKind(alias: value) else {
-                fail("unknown provider '\(value)' — use one of: \(ProviderKind.allCases.map(\.rawValue).joined(separator: ", "))")
+                usageError("unknown provider '\(value)' — use one of: \(ProviderKind.allCases.map(\.rawValue).joined(separator: ", "))")
             }
             parsed.provider = kind
         case "-m", "--model":
-            guard let value = args.popFirst() else { fail("--model needs a name") }
+            guard let value = args.popFirst() else { usageError("--model needs a name") }
             parsed.model = value
         case "-y", "--yes", "--auto": parsed.autoApprove = true
         case "-r", "--read-only": parsed.readOnly = true
         case "-c", "--continue": parsed.continueLast = true
         case "--json": parsed.json = true
+        case "--trust": parsed.trust = true
+        case "--no-mcp": parsed.noMCP = true
+        case "-C", "--cwd":
+            guard let value = args.popFirst() else { usageError("\(arg) needs a folder") }
+            parsed.cwd = value
+        case "--tools":
+            guard let value = args.popFirst() else { usageError("--tools needs a list (or none)") }
+            parsed.tools = toolList(value)
+        case "--effort":
+            let value = args.popFirst() ?? ""
+            guard let level = Commands.effortLevel(value) else {
+                usageError("--effort is none, minimal, low, medium, high, xhigh or max")
+            }
+            parsed.effort = level
+        case "--context":
+            parsed.context = number(arg, args.popFirst(), min: 1_000)
         case "-q", "--quiet": parsed.quiet = true
-        case "--turns":
-            guard let value = args.popFirst(), let n = Int(value), n > 0 else { fail("--turns needs a positive number") }
-            parsed.maxTurns = n
-        case "-v", "--version":
+        case "--turns", "--max-turns":
+            let n = number(arg, args.popFirst(), min: 0)
+            parsed.maxTurns = n == 0 ? unlimitedTurns : n
+        case "-v", "-V", "--version":
             print("sak \(version)")
             exit(0)
         case "-h", "--help":
@@ -96,7 +151,7 @@ func parseArguments(_ argv: [String] = Array(CommandLine.arguments.dropFirst()))
             args = []
         default:
             if arg.hasPrefix("-"), arg.count > 1, parsed.promptWords.isEmpty {
-                fail("unknown option \(arg) (see sak --help)")
+                usageError("unknown option \(arg)")
             }
             parsed.promptWords.append(arg)
         }
@@ -104,23 +159,50 @@ func parseArguments(_ argv: [String] = Array(CommandLine.arguments.dropFirst()))
     return parsed
 }
 
-/// Flags win, then the last /model choice, then SAK_PROVIDER / SAK_MODEL, then the defaults.
-func resolveChoice(_ args: Arguments, settings: Settings, saved: ModelChoice? = ModelChoice.saved()) -> ModelChoice {
+/// A flag's number, or a usage error that says what came instead.
+func number(_ flag: String, _ value: String?, min: Int) -> Int {
+    guard let value else { usageError("\(flag) needs a number") }
+    guard let n = Int(value), n >= min else {
+        usageError("\(flag) needs a number\(min > 0 ? " of at least \(min)" : ""), not `\(value)`")
+    }
+    return n
+}
+
+/// Flags win, then the last /model choice, then the model last used with
+/// that provider, then SAK_PROVIDER / SAK_MODEL, then the provider's default.
+/// The provider alone when nothing names a model and it has no default
+/// (Groq, LM Studio… — see ProviderKind.defaultModel).
+func resolveChoice(_ args: Arguments, settings: Settings, saved: ModelChoice? = ModelChoice.saved(),
+                   last: [String: String] = ModelChoice.lastModels()) -> (provider: ProviderKind, model: String?) {
     let configured = settings["SAK_PROVIDER"].flatMap(ProviderKind.init(alias:))
     let provider = args.provider ?? saved?.provider ?? configured ?? .ollama
     let model = args.model
         ?? (saved?.provider == provider ? saved?.model : nil)
+        ?? last[provider.rawValue]
         ?? (configured == provider || (configured == nil && provider == .ollama) ? settings["SAK_MODEL"] : nil)
         ?? provider.defaultModel
-    return ModelChoice(provider: provider, model: model)
+    return (provider, model)
 }
 
 // MARK: - Start
 
 let args = parseArguments()
+// -C: work in another folder, as if sak were started there (run_shell
+// commands included).
+if let dir = args.cwd {
+    let path = (dir as NSString).expandingTildeInPath
+    var isDirectory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue,
+          FileManager.default.changeCurrentDirectoryPath(path) else { usageError("--cwd: \(dir) is not a folder") }
+}
 let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-let settings = Settings(projectDirectory: cwd)
-let choice = resolveChoice(args, settings: settings)
+// A cloned repository's own .env settings and MCP servers wait until the
+// folder is trusted (Trust.swift). Asked only with someone at the terminal.
+let trust = Trust.decide(cwd, forced: args.trust,
+                         canAsk: isatty(STDIN_FILENO) != 0 && isatty(STDERR_FILENO) != 0)
+if let note = trust.note { Console(progressToStderr: true).progress(note, .yellow) }   // stdout stays the answer's
+let settings = Settings(projectDirectory: cwd, trustedProject: trust.trusted)
+let resolved = resolveChoice(args, settings: settings)
 
 // Piped input becomes part of the request: `git diff | sak "review this"`.
 let stdinIsTTY = isatty(STDIN_FILENO) != 0
@@ -145,16 +227,47 @@ var console = Console()
 console.progressToStderr = oneShot
 console.quiet = args.quiet
 
+// A provider with no default model (Groq, LM Studio…) and none named: a
+// chat lists its models to pick from; a one-off run can't ask.
+let choice: ModelChoice
+if let model = resolved.model {
+    choice = ModelChoice(provider: resolved.provider, model: model)
+} else {
+    let kind = resolved.provider
+    if oneShot { usageError("\(kind.displayName) has no default model: name one with -m (in a chat, sak lists them to pick from)") }
+    if let reason = kind.unavailableReason(in: settings) { fail("\(kind.displayName) \(reason)") }
+    let models: [LLMModelInfo]
+    do { models = try await Commands.chatModels(kind, settings: settings) } catch {
+        fail("couldn't list \(kind.displayName)'s models (\(error)) — name one with -m")
+    }
+    console.out("Provider: \(console.styled(kind.displayName, .bold)) — pick a model (type to narrow, or type a name it doesn't list)")
+    switch Picker.pick(Commands.modelChoices(models), start: nil, allowTyped: true) {
+    case .item(let i): choice = ModelChoice(provider: kind, model: models[i].id)
+    case .typed(let name): choice = ModelChoice(provider: kind, model: name)
+    case .cancelled: fail("no model picked — name one with -m", code: 2)
+    }
+    choice.save()
+}
+
 // SAK_AUTO=1: auto mode for every run — for a tool that drives sak (an editor,
 // an agent, a script) and can't answer prompts. Same as -y.
 let autoApprove = args.autoApprove || settings.autoMode
 let options = SessionOptions(autoApprove: autoApprove, readOnly: args.readOnly,
-                             maxTurns: args.maxTurns, console: console)
+                             maxTurns: args.maxTurns, console: console, trustedProject: trust.trusted,
+                             noMCP: args.noMCP, tools: args.tools, effort: args.effort, context: args.context)
 let session: Session
 do {
     session = try await Session(settings: settings, cwd: cwd, choice: choice, options: options)
 } catch {
     fail("\(error)")
+}
+
+// A --tools name no tool has is most likely a typo: say so rather than run without it.
+let unknown = Session.unknownTools(args.tools, available: Session.makeTools(settings: settings, cwd: cwd, readOnly: args.readOnly).map(\.name)
+                                   + ["delegate", "artifact_read", "artifact_search", "artifact_list"]
+                                   + session.mcp.tools.map(\.name))
+if !unknown.isEmpty {
+    console.progress("--tools: no tool named \(unknown.joined(separator: ", "))\(args.readOnly && unknown.contains(where: ["write_file", "edit_file", "run_shell"].contains) ? " (read-only mode has no edit or shell tools)" : "") — see /tools", .yellow)
 }
 
 if args.continueLast {
@@ -295,6 +408,7 @@ chat: while true {
     }
     try? await SavedSessions.save(session.agent, name: SavedSessions.defaultName(for: cwd))
 }
+await commands.offerToStopJobs()
 console.out(console.styled("bye — `sak -c` picks this chat up again", .dim))
 
 /// For tests: the parser over a given argument list (main.swift's top-level

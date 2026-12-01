@@ -22,11 +22,7 @@ enum ModelWindows {
 
     /// When nothing is known: a local model is small, a hosted one isn't.
     static func fallback(_ provider: ProviderKind) -> Int {
-        switch provider {
-        case .ollama: 32_768
-        case .anthropic: 200_000
-        case .openai, .gemini, .openrouter: 128_000
-        }
+        provider.isLocal ? 32_768 : provider == .anthropic ? 200_000 : 128_000
     }
 
     enum Source: String { case provider, family, assumed }

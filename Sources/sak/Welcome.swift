@@ -240,7 +240,9 @@ enum Welcome {
     /// their server, as a count: a browser server alone brings dozens.
     static func group(tools: [String], mcpServerOf: [String: String]) -> [(label: String, names: [String])] {
         let known: [(String, [String])] = [
-            ("files", ["list_dir", "search_files", "read_file", "edit_file", "write_file", "patch_file"]),
+            ("files", ["list_dir", "search_files", "read_file", "code_map", "edit_file", "write_file", "patch_file"]),
+            ("plan", ["todo", "delegate"]),
+            ("context", ["artifact_read", "artifact_search", "artifact_list"]),
             ("shell", ["run_shell", "run_python"]),
             ("web", ["web_search", "fetch_url"]),
             ("skills", ["use_skill", "learn_skill", "import_skill"]),

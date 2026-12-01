@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "sak-cli",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .executable(name: "sak", targets: ["sak"]),
     ],

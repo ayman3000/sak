@@ -99,9 +99,11 @@ enum MCPServers {
         return ([], [])
     }
 
-    /// The config files, project first: `./.sak/mcp.json`, then `~/.config/sak/mcp.json`.
-    static func files(projectDirectory: URL) -> [URL] {
-        [projectDirectory.appendingPathComponent(".sak/mcp.json"), Settings.configDirectory.appendingPathComponent("mcp.json")]
+    /// The config files, project first: `./.sak/mcp.json` (only in a trusted
+    /// folder — see Trust.swift), then `~/.config/sak/mcp.json`.
+    static func files(projectDirectory: URL, trustedProject: Bool = true) -> [URL] {
+        (trustedProject ? [projectDirectory.appendingPathComponent(".sak/mcp.json")] : [])
+            + [Settings.configDirectory.appendingPathComponent("mcp.json")]
     }
 
     /// What `connect` found: tools to register and lines for the banner / `/mcp`.
@@ -118,11 +120,12 @@ enum MCPServers {
     /// Connects every configured server (a few seconds at most each) and
     /// bridges its tools. A server that fails is a line in the report, not a
     /// reason to stop. Returns an empty result when no file exists.
-    static func connect(projectDirectory: URL, readOnly: Bool, withNaseem: Bool = true) async -> Connected {
+    static func connect(projectDirectory: URL, readOnly: Bool, withNaseem: Bool = true,
+                        trustedProject: Bool = true) async -> Connected {
         var out = Connected()
         var servers: [Server] = []
         var seen = Set<String>()
-        for file in files(projectDirectory: projectDirectory) {
+        for file in files(projectDirectory: projectDirectory, trustedProject: trustedProject) {
             guard let data = try? Data(contentsOf: file) else { continue }
             do {
                 for s in try parse(data) where !seen.contains(s.name) { servers.append(s); seen.insert(s.name) }

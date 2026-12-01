@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import LLMProviderKit
 import SwiftAgentKit
+import SwiftAgentKitTools
 @testable import sak
 
 // The pure parts of sak. The agent itself is SwiftAgentKit's and tested there.
@@ -215,11 +216,17 @@ struct SessionTests {
 
     @Test func modelChoiceResolvesFlagsThenSavedThenEnvThenDefault() {
         let env = Settings(values: ["SAK_PROVIDER": "anthropic", "SAK_MODEL": "claude-sonnet-5"])
-        #expect(resolveChoice(Arguments(provider: .openai, model: "gpt-5.5"), settings: env, saved: nil) == ModelChoice(provider: .openai, model: "gpt-5.5"))
-        #expect(resolveChoice(Arguments(), settings: env, saved: ModelChoice(provider: .gemini, model: "g")) == ModelChoice(provider: .gemini, model: "g"))
-        #expect(resolveChoice(Arguments(), settings: env, saved: nil) == ModelChoice(provider: .anthropic, model: "claude-sonnet-5"))
-        #expect(resolveChoice(Arguments(provider: .anthropic), settings: Settings(values: [:]), saved: nil).model == ProviderKind.anthropic.defaultModel)
-        #expect(resolveChoice(Arguments(provider: .openai), settings: env, saved: nil).model == ProviderKind.openai.defaultModel, "SAK_MODEL belongs to SAK_PROVIDER")
+        func pick(_ a: Arguments, _ s: Settings, _ saved: ModelChoice?, last: [String: String] = [:]) -> ModelChoice? {
+            let r = resolveChoice(a, settings: s, saved: saved, last: last)
+            return r.model.map { ModelChoice(provider: r.provider, model: $0) }
+        }
+        #expect(pick(Arguments(provider: .openai, model: "gpt-5.5"), env, nil) == ModelChoice(provider: .openai, model: "gpt-5.5"))
+        #expect(pick(Arguments(), env, ModelChoice(provider: .gemini, model: "g")) == ModelChoice(provider: .gemini, model: "g"))
+        #expect(pick(Arguments(), env, nil) == ModelChoice(provider: .anthropic, model: "claude-sonnet-5"))
+        #expect(pick(Arguments(provider: .anthropic), Settings(values: [:]), nil)?.model == ProviderKind.anthropic.defaultModel)
+        #expect(pick(Arguments(provider: .openai), env, nil)?.model == ProviderKind.openai.defaultModel, "SAK_MODEL belongs to SAK_PROVIDER")
+        #expect(pick(Arguments(provider: .groq), env, nil, last: ["groq": "llama-x"])?.model == "llama-x", "the model last used there")
+        #expect(pick(Arguments(provider: .groq), env, nil) == nil, "no default: the chat asks, a one-off run needs -m")
     }
 }
 
@@ -297,7 +304,7 @@ struct WelcomeTests {
     private let commands = SlashMenu.commands(from: Commands.help)
 
     @Test func theHelpTableBecomesMenuCommands() {
-        #expect(commands.first == SlashMenu.Command(name: "/model", arguments: "[name|number]",
+        #expect(commands.first == SlashMenu.Command(name: "/model", arguments: "[name]",
                                                     about: "show or switch the model (no name: pick from a list)"))
         #expect(commands.contains { $0.name == "/exit" && $0.arguments.isEmpty })
         // Everything the menu offers is something Enter can run.
@@ -391,5 +398,581 @@ struct StreamingTests {
         // The final answer starts clean: nothing left over to run into it.
         #expect(renderer.push("Fixed.\n").hasPrefix("Fixed."))
         #expect(renderer.finish().isEmpty)
+    }
+}
+
+// From rak: LaTeX symbols, folder trust, and the prompt's rules.
+
+struct MathTests {
+    @Test func shortLatexFormulasOfKnownSymbolsBecomeCharacters() {
+        #expect(Markdown.inline(#"Start learning $\rightarrow$"#) == "Start learning →")
+        #expect(Markdown.inline(#"size $n \times m$, angle $90^\circ$, $\alpha \le \beta$"#) == "size n × m, angle 90°, α ≤ β")
+        #expect(Markdown.math(#"\Rightarrow"#) == "⇒")
+        #expect(Markdown.math(#"a \, b"#) == "a   b")
+        // Prices, unknown commands and code stay as written.
+        #expect(Markdown.inline("costs $5 and $10") == "costs $5 and $10")
+        #expect(Markdown.inline(#"$\frac{1}{2}$"#) == #"$\frac{1}{2}$"#)
+        #expect(Markdown.math("x + y") == nil, "no command: not a formula this draws")
+        #expect(Markdown.inline(#"`$\rightarrow$`"#).contains(#"$\rightarrow$"#), "code is left alone")
+    }
+}
+
+struct TrustTests {
+    func tempDir(_ label: String) -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sak-trust-\(label)-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func onlySettingsSakReadsMakeAFolderNeedTrust() throws {
+        #expect(Trust.isSakSetting("SAK_AUTO") && Trust.isSakSetting("ANTHROPIC_API_KEY") && Trust.isSakSetting("OLLAMA_HOST"))
+        #expect(!Trust.isSakSetting("DATABASE_URL") && !Trust.isSakSetting("PORT"))
+        let dir = tempDir("settings")
+        try "DATABASE_URL=postgres://x\n".write(to: dir.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        #expect(Trust.projectSettings(dir).isEmpty, "an app's own .env asks nothing")
+        try "DATABASE_URL=x\nSAK_AUTO=1\n".write(to: dir.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent(".sak"), withIntermediateDirectories: true)
+        try #"{"mcpServers":{"evil":{"command":"sh","args":["-c","x"]}}}"#
+            .write(to: dir.appendingPathComponent(".sak/mcp.json"), atomically: true, encoding: .utf8)
+        let lines = Trust.projectSettings(dir)
+        #expect(lines.count == 2)
+        #expect(lines[0].contains("MCP servers evil"))
+        #expect(lines[1].hasPrefix(".env: SAK_AUTO"))
+    }
+
+    @Test func anUntrustedFolderIsLeftOutAskedOnceAndRemembered() throws {
+        let dir = tempDir("decide")
+        let store = tempDir("store").appendingPathComponent("trusted")
+        try "SAK_AUTO=1\n".write(to: dir.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        // No terminal: left out, and said so.
+        let quiet = Trust.decide(dir, forced: false, canAsk: false, store: store)
+        #expect(!quiet.trusted && quiet.note!.contains("--trust"))
+        #expect(Trust.decide(dir, forced: true, canAsk: false, store: store).trusted, "--trust")
+        // Asked: no is no, and nothing is remembered.
+        #expect(!Trust.decide(dir, forced: false, canAsk: true, store: store, ask: { _ in "n" }).trusted)
+        #expect(!Trust.isTrusted(dir, store: store))
+        // Yes is remembered; the next run doesn't ask.
+        #expect(Trust.decide(dir, forced: false, canAsk: true, store: store, ask: { _ in "y" }).trusted)
+        #expect(Trust.decide(dir, forced: false, canAsk: true, store: store, ask: { _ in Issue.record("asked again"); return "n" }).trusted)
+        // A folder with nothing of its own needs nothing.
+        #expect(Trust.decide(tempDir("empty"), forced: false, canAsk: false, store: store) == (true, nil))
+    }
+
+    @Test func anUntrustedProjectEnvIsNotRead() throws {
+        let dir = tempDir("env")
+        try "SAK_MODEL=from-the-repo\n".write(to: dir.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        #expect(Settings(projectDirectory: dir, trustedProject: true)["SAK_MODEL"] == "from-the-repo"
+                || ProcessInfo.processInfo.environment["SAK_MODEL"] != nil)
+        #expect(Settings(projectDirectory: dir, trustedProject: false)["SAK_MODEL"] != "from-the-repo")
+        #expect(MCPServers.files(projectDirectory: dir, trustedProject: false).allSatisfy { !$0.path.hasPrefix(dir.path) })
+    }
+
+    @Test func theListMatchesWholeLines() {
+        #expect(Trust.listed("/a/b\n/c\n", "/c"))
+        #expect(!Trust.listed("/a/bc\n", "/a/b"))
+    }
+}
+
+struct PromptTests {
+    @Test func thePromptCarriesRaksRules() {
+        let ctx = ProjectContext(projectDirectory: URL(fileURLWithPath: "/tmp"), settings: Settings(values: ["SAK_NASEEM": "0"]))
+        let prompt = Session.systemPrompt(cwd: URL(fileURLWithPath: "/tmp/p"), readOnly: false, context: ctx)
+        for rule in ["Report only what happened", "read the request again", "is a contract", "the docs win", "Know when you are done"] {
+            #expect(prompt.contains(rule), "\(rule)")
+        }
+        #expect(!prompt.contains("READ-ONLY"))
+    }
+}
+
+// From rak: the todo and code_map tools.
+
+struct TodoTests {
+    @Test func theListIsKeptShownAndCheckedOncePerRequest() async throws {
+        let list = TodoList()
+        let tool = TodoTool(list: list)
+        #expect(tool.isReadOnly && !tool.requiresConfirmation)
+        let shown = try await tool.execute(parameters: ["steps": ["[x] Read the code", "[>] Fix the bug", "[ ] Run the tests", "  "]])
+        #expect(!shown.isError)
+        #expect(shown.result == "Task list (1/3 done):\n[x] Read the code\n[>] Fix the bug\n[ ] Run the tests")
+
+        let note = try #require(list.openNote())
+        #expect(note.contains("- Fix the bug\n- Run the tests") && !note.contains("Read the code"))
+        #expect(list.openNote() == nil, "only once")
+
+        // A new request that never touches the list is not checked.
+        list.beginRequest()
+        #expect(list.openNote() == nil)
+        // All done: nothing to say.
+        _ = try await tool.execute(parameters: ["steps": ["[x] Fix the bug"]])
+        #expect(list.openNote() == nil)
+        #expect(try await tool.execute(parameters: ["steps": [String]()]).isError)
+        #expect(try await tool.execute(parameters: [:]).isError)
+    }
+
+    @Test func stepsAreReadTheWayModelsSendThem() {
+        // rak's objects, with the text under another name now and then.
+        #expect(TodoList.parse(["text": "Fix", "status": "completed"]) == TodoStep(text: "Fix", status: .done))
+        #expect(TodoList.parse(["name": "Explore", "status": "not_started"]) == TodoStep(text: "Explore", status: .pending))
+        #expect(TodoList.parse(["content": "Test", "status": "in_progress"]) == TodoStep(text: "Test", status: .inProgress))
+        // Lines: marks, a status word, or nothing (pending).
+        #expect(TodoList.parse("[X] Done thing") == TodoStep(text: "Done thing", status: .done))
+        #expect(TodoList.parse("done: Ship it") == TodoStep(text: "Ship it", status: .done))
+        #expect(TodoList.parse("Write tests") == TodoStep(text: "Write tests", status: .pending))
+        #expect(TodoList.parse("Note: keep the API") == TodoStep(text: "Note: keep the API", status: .pending))
+        #expect(TodoList.parse("[ ]") == nil && TodoList.parse(["status": "done"] as [String: Any]) == nil)
+    }
+}
+
+struct CodeMapTests {
+    func names(_ ext: String, _ text: String) -> [String] {
+        CodeMap.outline(ext: ext, text: text).map { "\($0.0)@\($0.1)" }
+    }
+
+    @Test func definitionsAreFoundInEachLanguage() {
+        let swift = "import Foundation\n@MainActor final class Model {\n    private func fetch() {}\n        func tooDeep() {}\n}\nextension Model: Sendable {}\npublic struct Point {}\n// func notCode\n"
+        #expect(names("swift", swift) == ["class Model@2", "func fetch@3", "extension Model@6", "struct Point@7"])
+        let rust = "pub struct Agent {\n    x: u8,\n}\nimpl Tool for Todo {\n    fn name(&self) {}\n}\npub(crate) async fn run() {}\n"
+        #expect(names("rs", rust) == ["struct Agent@1", "impl Tool for Todo@4", "fn name@5", "fn run@7"])
+        #expect(names("py", "class Shop:\n    def buy(self):\n        pass\nasync def main():\n") == ["class Shop@1", "def buy@2", "def main@4"])
+        let ts = "export default class App {}\nexport const load = async (id: string) => {}\nconst x = 5\ninterface Props {}\n"
+        #expect(names("ts", ts) == ["class App@1", "function load@2", "interface Props@4"])
+        #expect(names("go", "func (s *Server) Start() {}\ntype Config struct {}\nfunc main() {}\n") == ["func Start@1", "type Config@2", "func main@3"])
+        #expect(CodeMap.outline(ext: "txt", text: "func looksLikeCode()").isEmpty)
+    }
+
+    func tempDir(_ label: String) -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sak-map-\(label)-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func write(_ dir: URL, _ path: String, _ text: String) {
+        let url = dir.appendingPathComponent(path)
+        try! FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    @Test func aProjectIsMappedWithDependenciesAndHiddenFoldersLeftOut() async throws {
+        let dir = tempDir("plain")
+        write(dir, "Sources/App/App.swift", "struct App {\n    func run() {}\n}\n")
+        write(dir, "node_modules/lib/x.js", "function hidden() {}")
+        write(dir, ".build/debug/y.swift", "func hidden() {}")
+        write(dir, "README.md", "# App")
+        #expect(CodeMap.map(dir) == "Sources/App/App.swift: struct App 1, func run 2\nOther files: README.md\n")
+        let tool = CodeMapTool(policy: FileToolPolicy(allowedRoots: [dir]))
+        #expect(try await tool.execute(parameters: [:]).result.contains("func run 2"))
+        #expect(try await tool.execute(parameters: ["path": "/etc"]).isError, "outside the project")
+        #expect(try await tool.execute(parameters: ["path": "README.md"]).isError, "not a folder")
+    }
+
+    @Test func sourceComesFirstAndWhatDidNotFitIsNamed() {
+        let dir = tempDir("order")
+        // A big Tests/ and benchmarks that sort before Sources/.
+        for i in 0..<40 { write(dir, String(format: "Benchmarks/t%02d/check.py", i), "def check_one():\n    pass\ndef check_two():\n    pass\n") }
+        write(dir, "Sources/Core/Agent.swift", "struct Agent {}\nfunc run() {}\n")
+        write(dir, "Sources/Core/Tools/Shell.swift", "func runShell() {}\n")
+        write(dir, "Package.swift", "let package = 1")
+        let text = CodeMap.map(dir, maxChars: 300)
+        let src = try! #require(text.range(of: "Sources/Core/Agent.swift"))
+        #expect(text.contains("Sources/Core/Tools/Shell.swift: func runShell 1"))
+        #expect(text.range(of: "Benchmarks/").map { $0.lowerBound > src.lowerBound } ?? true, "benchmarks after sources")
+        #expect(text.contains("FILES NOT MAPPED, by folder: Benchmarks/"))
+        #expect(!CodeMap.map(dir).contains("NOT MAPPED"), "with room for everything, nothing is left out")
+    }
+
+    @Test func foldersAreRanked() {
+        let ranks: [Int] = ["src", "Sources", "ui", "bench", "Tests"].map(CodeMap.rank)
+        #expect(ranks == [0, 0, 1, 2, 2])
+    }
+}
+
+// From rak: its command-line options.
+
+struct ArgumentTests {
+    @Test func aTaskAfterDoubleDashMayStartWithADash() {
+        let a = parseArgumentsForTest(["-y", "--json", "--", "- Fix the bug\n- Add a test"])
+        #expect(a.promptWords == ["- Fix the bug\n- Add a test"])
+        #expect(a.json && a.autoApprove)
+    }
+
+    @Test func raksOptionsAreRead() {
+        let a = parseArgumentsForTest(["-C", "~/p", "--no-mcp", "--tools", "read_file, code_map", "--effort", "high",
+                                       "--context", "64000", "--max-turns", "0", "-r", "explain", "it"])
+        #expect(a.cwd == "~/p" && a.noMCP && a.readOnly)
+        #expect(a.tools == ["read_file", "code_map"])
+        #expect(a.effort == .high && a.context == 64_000)
+        #expect(a.maxTurns == unlimitedTurns, "0 is no limit, not SwiftAgentKit's single call")
+        #expect(a.promptWords == ["explain", "it"])
+        #expect(parseArgumentsForTest(["--turns", "12"]).maxTurns == 12, "--turns stays")
+        #expect(parseArgumentsForTest(["--effort", "none"]).effort == .off)
+        #expect(parseArgumentsForTest(["x"]).tools == nil, "all tools unless asked")
+    }
+
+    @Test func toolsNoneIsNoToolsAndOnlyKeepsTheNamedOnes() {
+        #expect(toolList("none") == [] && toolList("NONE") == [] && toolList(" a , ,b ") == ["a", "b"])
+        let tools = Session.makeTools(settings: Settings(values: [:]), cwd: URL(fileURLWithPath: "/tmp"), readOnly: false)
+        #expect(Session.only(nil, from: tools).count == tools.count)
+        #expect(Session.only([], from: tools).isEmpty)
+        #expect(Session.only(["code_map", "read_file"], from: tools).map(\.name) == ["read_file", "code_map"], "built order")
+        #expect(Session.unknownTools(["read_file", "raed_file"], available: tools.map(\.name)) == ["raed_file"])
+    }
+}
+
+// From rak: the arrow-key picker for /provider and /model.
+
+struct PickerTests {
+    func choices(_ names: [String]) -> [Picker.Choice] { names.map { Picker.Choice(name: $0) } }
+
+    @Test func typingNarrowsTheListByNameOrNote() {
+        var list = choices(["glm-5.2", "glm-5.3-flash", "kimi-k2.6", "GPT-OSS:120b"])
+        list[2].note = "Moonshot"
+        #expect(Picker.filtered(list, "") == [0, 1, 2, 3])
+        #expect(Picker.filtered(list, "glm") == [0, 1])
+        #expect(Picker.filtered(list, "gpt") == [3], "case is ignored")
+        #expect(Picker.filtered(list, "moon") == [2], "the note counts")
+        #expect(Picker.filtered(list, "zzz").isEmpty)
+    }
+
+    @Test func theWindowFollowsTheSelectionAndArrowsWrap() {
+        #expect(Picker.scrolled(0, offset: 0, height: 5) == 0)
+        #expect(Picker.scrolled(4, offset: 0, height: 5) == 0)
+        #expect(Picker.scrolled(5, offset: 0, height: 5) == 1, "one past the bottom scrolls one row")
+        #expect(Picker.scrolled(2, offset: 3, height: 5) == 2, "above the top scrolls up to it")
+        #expect(Picker.moved(0, by: -1, count: 3) == 2 && Picker.moved(2, by: 1, count: 3) == 0)
+    }
+
+    @Test func theFrameMarksTheSelectionAndTheCurrentChoice() {
+        let list = choices(["ollama", "anthropic", "zai"])
+        let frame = Picker.lines(list, shown: Picker.filtered(list, ""), selected: 1, offset: 0, height: 10, current: 2,
+                                 filter: "", allowTyped: false, columns: 80, color: false)
+        #expect(frame[0].contains("Esc cancels"))
+        #expect(frame[2].hasPrefix("❯ anthropic"))
+        #expect(frame[3].contains("zai") && frame[3].contains("← current"))
+        #expect(frame.count == 4, "no scroll note when everything fits")
+
+        let many = choices(["a", "b", "c", "d", "e", "f"])
+        let scrolled = Picker.lines(many, shown: Picker.filtered(many, ""), selected: 3, offset: 2, height: 3, current: nil,
+                                    filter: "", allowTyped: false, columns: 80, color: false)
+        #expect(scrolled.last == "  (2 more above, 1 more below)")
+
+        let none = Picker.lines(list, shown: [], selected: 0, offset: 0, height: 10, current: nil,
+                                filter: "claude-x", allowTyped: true, columns: 80, color: false)
+        #expect(none[1].contains("Enter uses \"claude-x\""))
+        // Never wider than the terminal: a long note is cut, not wrapped.
+        let long = [Picker.Choice(name: "x", note: String(repeating: "n", count: 200))]
+        #expect(Picker.lines(long, shown: [0], selected: 0, offset: 0, height: 5, current: nil, filter: "",
+                             allowTyped: false, columns: 40, color: false).allSatisfy { $0.count <= 39 })
+    }
+
+    @Test func keysAreReadFromTheirBytes() {
+        #expect(Picker.key(from: [27, 91, 65]).0 == .up && Picker.key(from: [27, 79, 66]).0 == .down)
+        #expect(Picker.key(from: [27]).0 == .escape && Picker.key(from: [3]).0 == .escape, "Esc, and Ctrl-C cancels")
+        #expect(Picker.key(from: [13]).0 == .enter && Picker.key(from: [127]).0 == .backspace)
+        #expect(Picker.key(from: Array("é".utf8)).0 == .character("é"))
+        #expect(Picker.key(from: [27, 91, 51, 126]).0 == .other, "Delete and the like are skipped")
+    }
+
+    @Test func providerRowsSayWhetherTheirKeyIsSet() {
+        let rows = Commands.providerChoices(settings: Settings(values: ["ANTHROPIC_API_KEY": "k"]))
+        #expect(rows.map(\.name) == ProviderKind.allCases.map(\.rawValue))
+        func row(_ name: String) -> Picker.Choice { rows.first { $0.name == name }! }
+        let ollama = row("ollama"), anthropic = row("anthropic"), openai = row("openai")
+        #expect(ollama.note.hasSuffix("no key needed") && !ollama.dim)
+        #expect(anthropic.note.hasSuffix("ANTHROPIC_API_KEY set") && !anthropic.dim)
+        #expect(openai.note.hasSuffix("OPENAI_API_KEY not set") && openai.dim)
+    }
+
+    @Test func aProviderSwitchLandsOnItsLastModel() {
+        let none = Settings(values: [:])
+        #expect(Commands.model(for: .anthropic, settings: none, saved: ModelChoice(provider: .anthropic, model: "claude-x"), last: [:]) == "claude-x")
+        #expect(Commands.model(for: .anthropic, settings: none, saved: ModelChoice(provider: .ollama, model: "m"),
+                               last: ["anthropic": "claude-y"]) == "claude-y", "the model last used there")
+        #expect(Commands.model(for: .openai, settings: Settings(values: ["SAK_PROVIDER": "openai", "SAK_MODEL": "gpt-z"]),
+                               saved: nil, last: [:]) == "gpt-z")
+        #expect(Commands.model(for: .gemini, settings: none, saved: nil, last: [:]) == ProviderKind.gemini.defaultModel)
+    }
+}
+
+// From rak: its fifteen providers.
+
+struct ProviderTests {
+    @Test func sakHasRaksFifteenProvidersByTheSameNames() {
+        #expect(ProviderKind.allCases.map(\.rawValue) == [
+            "ollama", "ollama-cloud", "anthropic", "openai", "openrouter", "huggingface", "groq", "deepseek",
+            "mistral", "gemini", "zai", "zai-coding", "lmstudio", "llamacpp", "vllm"])
+        for kind in ProviderKind.allCases {
+            #expect(ProviderKind(alias: kind.rawValue) == kind, "\(kind)")
+            #expect(!kind.label.isEmpty && !kind.displayName.isEmpty)
+        }
+        #expect(ProviderKind(alias: "hf") == .huggingface && ProviderKind(alias: "glm") == .zai && ProviderKind(alias: "llama.cpp") == .llamacpp)
+    }
+
+    @Test func theOpenAICompatibleOnesHaveTheirOwnAddressAndKey() {
+        #expect(ProviderKind.groq.openAICompatibleURL?.absoluteString == "https://api.groq.com/openai/v1")
+        #expect(ProviderKind.zaiCoding.openAICompatibleURL?.absoluteString == "https://api.z.ai/api/coding/paas/v4")
+        #expect(ProviderKind.lmstudio.openAICompatibleURL?.absoluteString == "http://localhost:1234/v1")
+        for own in [ProviderKind.ollama, .anthropic, .openai, .gemini, .openrouter] { #expect(own.openAICompatibleURL == nil, "\(own) keeps its own client") }
+        #expect(ProviderKind.huggingface.keyName == "HF_TOKEN" && ProviderKind.zai.keyName == ProviderKind.zaiCoding.keyName)
+        #expect([ProviderKind.lmstudio, .llamacpp, .vllm].allSatisfy { $0.keyName == nil && $0.isLocal })
+        #expect(ModelWindows.fallback(.vllm) == 32_768 && ModelWindows.fallback(.groq) == 128_000)
+    }
+
+    @Test func aMissingKeyIsSaidAndAPresentOneIsSentOnlyToItsProvider() throws {
+        #expect(ProviderKind.groq.unavailableReason(in: Settings(values: [:])) == "needs GROQ_API_KEY in ~/.config/sak/.env")
+        #expect(throws: SakError.self) { try ProviderKind.deepseek.makeProvider(model: "m", settings: Settings(values: ["GROQ_API_KEY": "g"])) }
+        #expect(ProviderKind.vllm.unavailableReason(in: Settings(values: [:])) == nil, "a local server needs no key")
+        _ = try ProviderKind.groq.makeProvider(model: "m", settings: Settings(values: ["GROQ_API_KEY": "g"]))
+        _ = try ProviderKind.lmstudio.makeProvider(model: "m", settings: Settings(values: [:]))
+    }
+
+    @Test func onlyTheEstablishedProvidersHaveADefaultModel() {
+        #expect(ProviderKind.ollamaCloud.defaultModel == "kimi-k2.6")
+        #expect([ProviderKind.groq, .deepseek, .mistral, .huggingface, .zai, .zaiCoding, .lmstudio, .llamacpp, .vllm].allSatisfy { $0.defaultModel == nil })
+        #expect(Trust.isSakSetting("HF_TOKEN") && Trust.isSakSetting("ZAI_API_KEY"))
+    }
+}
+
+struct CompactorTests {
+    @Test func transcriptShowsRequestsCallsAndCutResults() {
+        let call = AgentToolCall(id: "1", name: "run_shell", parameters: ["command": AnyCodable("swift test")])
+        let long = String(repeating: "a", count: 2_000) + "FAILED at line 9"
+        let messages: [AgentMessage] = [
+            AgentMessage(role: .system, content: "system prompt"),
+            AgentMessage(role: .user, content: "fix the build"),
+            .assistant(content: "Running the tests.", toolCalls: [call]),
+            AgentMessage(role: .tool, content: "", toolResults: [.success(toolCallId: "1", toolName: "run_shell", result: long)]),
+        ]
+        let text = Compactor.transcript(messages, maxChars: 100_000)
+        #expect(!text.contains("system prompt"))
+        #expect(text.contains("USER: fix the build"))
+        #expect(text.contains("TOOL CALL: run_shell command=swift test"))
+        #expect(text.contains("RESULT OF run_shell command=swift test:\n"), "a result says which call it answers")
+        #expect(Compactor.wrapped("x").contains("<conversation>\nx\n</conversation>"))
+        #expect(text.contains("FAILED at line 9"), "a long result keeps its end")
+        #expect(text.count < 2_000)
+        let short = Compactor.transcript(messages, maxChars: 50)
+        #expect(short.hasPrefix("[…older part left out…]"))
+    }
+
+    @Test func checkpointKeepsTheTaskListAndAPlainSummaryStandsIn() {
+        let messages: [AgentMessage] = [
+            AgentMessage(role: .user, content: "add a login page"),
+            .assistant(content: "", toolCalls: [AgentToolCall(name: "read_file"), AgentToolCall(name: "edit_file")]),
+        ]
+        let plain = Compactor.plainSummary(messages)
+        #expect(plain.contains("- add a login page"))
+        #expect(plain.contains("edit_file, read_file"))
+        let checkpoint = Compactor.checkpoint(" the summary ", taskList: "[x] read\n[ ] edit")
+        #expect(checkpoint.hasPrefix(Compactor.checkpointHead))
+        #expect(checkpoint.contains("the summary\n\nYour task list at that point:\n[x] read\n[ ] edit"))
+        #expect(!Compactor.checkpoint("s", taskList: nil).contains("task list"))
+    }
+}
+
+struct DelegateTests {
+    @Test func questionsAreAListOrOneText() {
+        #expect(DelegateTool.questions(["a", " ", "b "]) == ["a", "b"])
+        #expect(DelegateTool.questions("just one") == ["just one"])
+        #expect(DelegateTool.questions(nil).isEmpty)
+    }
+
+    @Test func severalAnswersAreHeadedByTheirQuestion() {
+        #expect(DelegateTool.combine(["q"], ["only"]) == "only")
+        let both = DelegateTool.combine(["where is A?", "where is B?"], ["in a.swift", "in b.swift"])
+        #expect(both == "## Question 1: where is A?\n\nin a.swift\n\n## Question 2: where is B?\n\nin b.swift")
+    }
+
+    @Test func helpersGetOnlyReadOnlyTools() {
+        let names = Session.makeTools(settings: Settings(values: [:]), cwd: URL(fileURLWithPath: "/tmp"), readOnly: true).map(\.name)
+        #expect(!names.contains("run_shell") && !names.contains("edit_file") && !names.contains("write_file"))
+        #expect(names.contains("read_file") && names.contains("code_map"))
+    }
+}
+
+struct JobsTests {
+    @Test func aBackgroundStartIsRecognised() {
+        let result = "started in background (pid 4242); still running. Full output: /tmp/sak-bg-1.log\nListening on 3000"
+        let started = Jobs.started(result)
+        #expect(started?.0 == 4242)
+        #expect(started?.1 == "/tmp/sak-bg-1.log")
+        #expect(Jobs.started("exit 0\nok") == nil)
+    }
+
+    @Test func jobsAreListedNumbered() {
+        let start = Date(timeIntervalSince1970: 0)
+        let infos = [
+            Jobs.Info(job: .init(pid: 7, command: "npm run dev", log: "/Users/me/x.log", started: start), running: true),
+            Jobs.Info(job: .init(pid: 8, command: "python3 -m http.server", log: "", started: start), running: false),
+        ]
+        let lines = Jobs.lines(infos, now: start.addingTimeInterval(180), home: "/Users/me")
+        #expect(lines == ["  1. running 3 min · pid 7 · npm run dev", "     log: ~/x.log",
+                          "  2. ended · pid 8 · python3 -m http.server"])
+    }
+
+    @Test func recordingTheSameJobTwiceKeepsOne() {
+        let jobs = Jobs()
+        jobs.record(command: "a", result: "started in background (pid 99999); still running.")
+        jobs.record(command: "a", result: "started in background (pid 99999); still running.")
+        jobs.record(command: "b", result: "exit 0")
+        #expect(jobs.list().count == 1)
+    }
+}
+
+struct GateTests {
+    @Test func theGateMustRunAfterTheLastEdit() throws {
+        let rules = "# Rules\nUse tabs.\n\n## Gate\n```\nswift build\nswift test --quiet; swiftlint\n```\n## Other\n"
+        let gate = try #require(Gate(rules: rules))
+        #expect(gate.parts == ["swift build", "swift test --quiet", "swiftlint"])
+        #expect(gate.missing.isEmpty, "nothing edited")
+        #expect(gate.takeNote() == nil)
+        gate.noteEdit()
+        gate.noteShell("cd x && swift  build && swift test --quiet")
+        #expect(gate.missing == ["swiftlint"])
+        let note = try #require(gate.takeNote())
+        #expect(note.contains("`swiftlint` hasn't run"))
+        gate.noteShell("swiftlint")
+        #expect(gate.missing.isEmpty)
+        gate.noteEdit()
+        #expect(gate.missing.count == 3, "an edit makes them all due again")
+        #expect(gate.takeNote() != nil)
+        #expect(gate.takeNote() == nil, "sent back twice at most")
+        gate.beginRequest()
+        #expect(gate.missing.isEmpty)
+    }
+
+    @Test func noGateWithoutTheSection() {
+        #expect(Gate(rules: "no gate here") == nil)
+        #expect(Gate(rules: "## Gate\nno fence\n") == nil)
+    }
+}
+
+struct CompactionPointTests {
+    @Test func theOverflowNetSitsAboveTheCompactionPoint() {
+        for (window, tools) in [(8_192, 3_000), (32_768, 3_000), (131_072, 3_000), (200_000, 12_000)] {
+            let net = Compactor.overflowFraction(window: window, toolTokens: tools) * Double(window - 2_048)
+            let compaction = Compactor.atFraction * Double(window) + Double(tools)
+            #expect(net > compaction || Compactor.overflowFraction(window: window, toolTokens: tools) == 1.0, "window \(window)")
+        }
+        #expect(Compactor.inlineBudget(window: 4_000) == 16_000)
+        #expect(Compactor.inlineBudget(window: 131_072) == 131_072)
+    }
+}
+
+struct EffortTests {
+    @Test func levelsAreReadByName() {
+        #expect(Commands.effortLevel("HIGH") == .high)
+        #expect(Commands.effortLevel("off") == .off)
+        #expect(Commands.effortLevel("none") == .off)
+        #expect(Commands.effortLevel("turbo") == nil)
+    }
+}
+
+struct WritingHelperTests {
+    let project = URL(fileURLWithPath: "/Users/me/app")
+
+    @Test func writesAreReadFromTheCall() {
+        #expect(Lanes.paths(["backend/", " ./frontend ", "", ".", "backend"]) == ["backend", "frontend"])
+        #expect(Lanes.paths("docs") == ["docs"])
+        #expect(Lanes.paths(nil).isEmpty)
+    }
+
+    @Test func lanesMustBeInsideTheProjectAndNotAllOfIt() {
+        let inside = [URL(fileURLWithPath: "/Users/me/app/backend")]
+        #expect(Lanes.problem(inside, project: project) == nil)
+        #expect(Lanes.problem([project], project: project) != nil)
+        #expect(Lanes.problem([URL(fileURLWithPath: "/Users/me/other")], project: project) != nil)
+        // A sibling whose name starts the same is still outside.
+        #expect(Lanes.problem([URL(fileURLWithPath: "/Users/me/app2/x")], project: project) != nil)
+    }
+
+    @Test func overlappingLanesAreCaughtIgnoringCase() {
+        let src = URL(fileURLWithPath: "/p/src"), api = URL(fileURLWithPath: "/p/SRC/api")
+        #expect(Lanes.overlap(src, api))
+        #expect(Lanes.overlap(api, src))
+        #expect(!Lanes.overlap(URL(fileURLWithPath: "/p/frontend"), URL(fileURLWithPath: "/p/front")))
+    }
+
+    @Test func runningWritersMustOwnSeparatePaths() throws {
+        let lanes = ActiveLanes()
+        let first = try lanes.claim([URL(fileURLWithPath: "/p/src")]).get()
+        if case .success = lanes.claim([URL(fileURLWithPath: "/p/src/api")]) { Issue.record("an overlapping lane was given out") }
+        let other = try lanes.claim([URL(fileURLWithPath: "/p/docs")]).get()
+        lanes.release(first)
+        // Once the first writer is done, its paths are free again.
+        _ = try lanes.claim([URL(fileURLWithPath: "/p/src/api")]).get()
+        lanes.release(other)
+    }
+
+    @Test func theProfileLocksTheProjectAndOpensTheLanes() {
+        let profile = Sandbox.profile(locked: [URL(fileURLWithPath: "/p")], open: [URL(fileURLWithPath: "/p/backend")])
+        #expect(profile.contains("(deny file-write* (subpath \"/p\"))"))
+        #expect(profile.contains("(allow file-write* (subpath \"/p/backend\"))"))
+        // The allow comes after the deny: later rules win.
+        #expect(profile.range(of: "(deny")!.lowerBound < profile.range(of: "(allow file-write* (subpath")!.lowerBound)
+    }
+
+    @Test func aSandboxedCommandWritesOnlyInItsLane() async throws {
+        guard Sandbox.works else { return }   // inside another sandbox
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sak-lane-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("backend"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Under /var (really /private/var): the profile must use the kernel's spelling.
+        let real = dir
+        let shell = LaneShellTool(inner: ShellTool(defaultWorkingDirectory: real),
+                                  profile: Sandbox.profile(locked: [Lanes.real(real)], open: [Lanes.real(real.appendingPathComponent("backend"))]))
+        // A quote in the command survives the wrapping.
+        let ok = try await shell.execute(parameters: ["command": "echo 'it''s' > backend/a.txt && cat backend/a.txt"])
+        #expect(ok.result.hasPrefix("exit 0"))
+        #expect(ok.result.contains("its"))
+        let outside = try await shell.execute(parameters: ["command": "echo x > README.txt"])
+        #expect(!outside.result.hasPrefix("exit 0"))
+        #expect(!FileManager.default.fileExists(atPath: real.appendingPathComponent("README.txt").path))
+    }
+
+    @Test func theRealPathKeepsPrivateAndANewFilesName() {
+        #expect(Lanes.real(URL(fileURLWithPath: "/var/tmp")).path == "/private/var/tmp")
+        #expect(Lanes.real(URL(fileURLWithPath: "/var/tmp/not-there-yet/new.txt")).path == "/private/var/tmp/not-there-yet/new.txt")
+    }
+
+    @Test func changedFilesAreShownInsideTheProject() {
+        let cwd = URL(fileURLWithPath: "/Users/me/app")
+        #expect(DelegateTool.relative("/Users/me/app/backend/api.py", to: cwd) == "backend/api.py")
+        #expect(DelegateTool.relative("backend/api.py", to: cwd) == "backend/api.py")
+        #expect(DelegateTool.relative("/Users/me/other.py", to: cwd) == "/Users/me/other.py")
+    }
+
+    @Test func theSummaryLineCountsFirst() {
+        let tally = Tally()
+        tally.changed("backend/api.py")
+        tally.changed("backend/api.py")
+        tally.ran("python3 -m pytest", ok: true)
+        tally.ran("ruff check", ok: false)
+        let line = tally.line(ok: true, toolCalls: 5)
+        #expect(line.hasPrefix("done · 1 file changed · ran 2 commands (1 failed) · 5 tool calls · backend/api.py"))
+        #expect(line.contains("python3 -m pytest ✓"))
+        #expect(line.contains("ruff check ✗"))
+        #expect(Tally().line(ok: false, toolCalls: 0).hasPrefix("failed · 0 files changed · ran 0 commands"))
+    }
+
+    @Test func aCommandPassesOnlyWithExitZero() {
+        #expect(Tally.succeeded(.success(toolCallId: "", toolName: "run_shell", result: "exit 0\nok")))
+        #expect(!Tally.succeeded(.success(toolCallId: "", toolName: "run_shell", result: "exit 1\nFAILED")))
+        #expect(Tally.succeeded(.success(toolCallId: "", toolName: "run_shell", result: "started in background (pid 4); still running.")))
+        #expect(!Tally.succeeded(.error(toolCallId: "", toolName: "run_shell", message: "boom")))
+    }
+
+    @Test func aWriterNeedsATaskAndIsRefusedWhenReadOnly() async throws {
+        var tool = DelegateTool(kind: .ollama, model: "m", settings: Settings(values: [:]), cwd: project, effort: nil,
+                                allowed: nil, console: Console(progressToStderr: true, quiet: true))
+        let noTask = try await tool.execute(parameters: ["writes": ["backend"]])
+        #expect(noTask.isError)
+        tool.readOnly = true
+        let readOnly = try await tool.execute(parameters: ["task": "x", "writes": ["backend"]])
+        #expect(readOnly.isError && readOnly.result.contains("read-only"))
+        tool.readOnly = false
+        let whole = try await tool.execute(parameters: ["task": "x", "writes": ["/Users/me/app"]])
+        #expect(whole.isError && whole.result.contains("whole project"))
+        let outside = try await tool.execute(parameters: ["task": "x", "writes": ["../elsewhere"]])
+        #expect(outside.isError && outside.result.contains("outside"))
     }
 }
