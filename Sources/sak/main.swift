@@ -21,6 +21,7 @@ struct Arguments {
     var model: String?
     var autoApprove = false
     var readOnly = false
+    var checkOnly = false
     var maxTurns = 30
     var json = false
     var quiet = false
@@ -67,6 +68,8 @@ func usage() -> String {
                             (for models that think; others ignore it)
       --context N           the model's context window in tokens, when sak's guess is wrong
       -r, --read-only       no edit or shell tools — safe for CI and reviews
+      --check-only          a reviewer: read-only, but runs tests and builds in a sandbox
+                            that refuses any write to the project (macOS sandbox-exec)
       --tools LIST          only these tools, comma-separated (read_file,search_files);
                             none: no tools at all, just the model
       --no-mcp              don't start the MCP servers (mcp.json, Naseem's) for this run
@@ -118,6 +121,7 @@ func parseArguments(_ argv: [String] = Array(CommandLine.arguments.dropFirst()))
             parsed.model = value
         case "-y", "--yes", "--auto": parsed.autoApprove = true
         case "-r", "--read-only": parsed.readOnly = true
+        case "--check-only": (parsed.readOnly, parsed.checkOnly) = (true, true)
         case "-c", "--continue": parsed.continueLast = true
         case "--json": parsed.json = true
         case "--trust": parsed.trust = true
@@ -252,7 +256,13 @@ if let model = resolved.model {
 // SAK_AUTO=1: auto mode for every run — for a tool that drives sak (an editor,
 // an agent, a script) and can't answer prompts. Same as -y.
 let autoApprove = args.autoApprove || settings.autoMode
-let options = SessionOptions(autoApprove: autoApprove, readOnly: args.readOnly,
+// --check-only needs the sandbox; without it (inside another sandbox) the run
+// is plain read-only, and says so.
+let checkOnly = args.checkOnly && Sandbox.works
+if args.checkOnly, !checkOnly {
+    console.progress("--check-only: the sandbox can't be applied here (already inside a sandbox?); this run is read-only with no commands.", .yellow)
+}
+let options = SessionOptions(autoApprove: autoApprove, readOnly: args.readOnly, checkOnly: checkOnly,
                              maxTurns: args.maxTurns, console: console, trustedProject: trust.trusted,
                              noMCP: args.noMCP, tools: args.tools, effort: args.effort, context: args.context)
 let session: Session
@@ -263,7 +273,7 @@ do {
 }
 
 // A --tools name no tool has is most likely a typo: say so rather than run without it.
-let unknown = Session.unknownTools(args.tools, available: Session.makeTools(settings: settings, cwd: cwd, readOnly: args.readOnly).map(\.name)
+let unknown = Session.unknownTools(args.tools, available: Session.makeTools(settings: settings, cwd: cwd, readOnly: args.readOnly, checkOnly: checkOnly).map(\.name)
                                    + ["delegate", "artifact_read", "artifact_search", "artifact_list"]
                                    + session.mcp.tools.map(\.name))
 if !unknown.isEmpty {
@@ -338,7 +348,7 @@ func printJSON(_ outcome: RunOutcome, code: Int32, session: Session) {
 /// "asks before changes", "read-only" or "auto mode" — for the panel and the status rule.
 @MainActor
 func modeLabel() -> String {
-    session.options.readOnly ? "read-only" : session.options.autoApprove ? "auto mode" : "asks before changes"
+    session.options.checkOnly ? "check-only" : session.options.readOnly ? "read-only" : session.options.autoApprove ? "auto mode" : "asks before changes"
 }
 
 @MainActor

@@ -77,7 +77,7 @@ Fixed. The DateParser used hh:mm (12-hour clock), so 14:30 couldn't be parsed. C
 - **Folder trust**: a cloned repository's own `.sak/mcp.json` (MCP servers are programs sak starts) and sak settings in its `.env` (`SAK_AUTO=1`, `OLLAMA_HOST`, keys) wait until you say you trust that folder — asked once, in a terminal, and remembered in `~/.config/sak/trusted`. Without a terminal they're left out, and sak says so; `--trust` uses them for one run.
 - **Works with your MCP servers**: a browser (chrome-devtools), a database, a docs server — from `mcp.json` or, if you use Naseem, the servers you already set up there.
 - **Any model you have**: fifteen providers, the same as rak's — Ollama (local or cloud), Anthropic, OpenAI, Gemini, OpenRouter, Hugging Face, Groq, DeepSeek, Mistral, Z.ai (and its GLM Coding Plan), and LM Studio, llama.cpp or vLLM on your Mac; switch mid-conversation and keep the context.
-- **Runs unattended**: one request from a script or CI, JSON out, exit codes that mean something; `--read-only` for reviews, `--auto` for pipelines you trust.
+- **Runs unattended**: one request from a script or CI, JSON out, exit codes that mean something; `--read-only` for reviews, `--check-only` for a reviewer that also runs the tests, `--auto` for pipelines you trust.
 - **Remembers per folder**: `sak -c` continues the last conversation in this folder; with Naseem it shares project notes and skills.
 
 ## Why a terminal agent
@@ -133,6 +133,7 @@ sak -c                                # continue this folder's last chat
 | `-P`, `--provider <name>` | use a provider (see *Providers* below); one with no default model needs `-m`, or offers its list in a chat |
 | `-m`, `--model <name>` | use a model |
 | `-r`, `--read-only` | no edit or shell tools |
+| `--check-only` | a reviewer: read-only, but `run_shell` runs tests and builds in a sandbox that refuses any write to the project; ends with PASS or NEEDS CHANGES |
 | `--tools <list>` | only these tools, comma-separated (`read_file,code_map`); `none` for just the model |
 | `--no-mcp` | don't start any MCP servers (`mcp.json` or Naseem's) for this run |
 | `-C`, `--cwd <dir>` | work in another folder, as if sak were started there |
@@ -215,6 +216,12 @@ git diff --staged | sak "review this diff for bugs" > review.md
 sak --read-only --json "list every TODO with its file and line"
 ```
 
+`--check-only` is a reviewer that runs the checks too: no edit tools, and `run_shell` runs under macOS's `sandbox-exec`, which refuses any write to the project (an `echo >> file` fails with "Operation not permitted"). Tests and builds still run, since build caches (`.build`, `__pycache__`, …) and the temporary folder stay writable. It can't start background servers, and it ends with a verdict line, **PASS** or **NEEDS CHANGES**. Where the sandbox can't be applied (inside another sandbox) it says so and runs as `--read-only`. From rak.
+
+```bash
+sak --check-only -y "Run the tests and review the last commit"
+```
+
 ```json
 {
   "ok": true, "exit_code": 0,
@@ -295,7 +302,7 @@ A tool the server marks read-only runs like `read_file`; any other asks first, l
 
 - File tools only reach the folder you started `sak` in (paths are resolved, symlinks included, before the check).
 - Shell commands can reach anything your user can — that is why each one asks first, unless you pass `-y` or turn on `/yes`. Edits and MCP tools that change things ask too. At the prompt: `y` once, `a` always for that tool, `s` for every tool of that MCP server, `A` for everything, all for this session.
-- `--read-only` has no edit or shell tools at all.
+- `--read-only` has no edit or shell tools at all; `--check-only` adds a shell that can't write the project.
 
 ## Works with Naseem
 
@@ -364,7 +371,7 @@ On the three tasks re-run the same day on kimi, sak was 1.2–2× faster than Cl
 What it doesn't do yet, honestly:
 
 - **No plan step.** It reads, then acts; there is no plan you approve first. For a big change, ask for the plan as a question (`-r`) before asking for the change.
-- **No sandbox for the agent's own shell commands.** They run as you, after you approve them (or always, with `--auto`). File tools are confined to the folder; shell commands are not. Only a writing helper's commands are sandboxed (to its paths); where `sandbox-exec` can't be applied (inside another sandbox) a writing helper gets no shell at all.
+- **No sandbox for the agent's own shell commands.** They run as you, after you approve them (or always, with `--auto`). File tools are confined to the folder; shell commands are not. Only `--check-only` commands (no writes to the project) and a writing helper's (writes only to its paths) are sandboxed; where `sandbox-exec` can't be applied (inside another sandbox) a writing helper gets no shell at all.
 - **A writing helper's sandbox lets build caches through** (`.build`, `__pycache__`, `.pytest_cache`, …) so its tests can run, and a `swift build` in a helper writes the shared `.build`. Running a whole-project build from two writers at once can still collide; have the main agent run the final build.
 - **Keys in `.env` are readable** by a shell command you approve, like any file. Keep keys in `~/.config/sak/.env`, not in a project.
 - **It can still touch tests you asked it to make pass** — the prompt forbids it, models sometimes do it anyway. Protected tests in a hidden copy are the real guard.

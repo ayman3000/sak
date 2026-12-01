@@ -157,6 +157,8 @@ enum Sandbox {
 struct LaneShellTool: AgentTool {
     let inner: ShellTool
     let profile: String
+    /// False in check-only mode: commands run to completion, no servers.
+    var allowBackground = true
     var name: String { inner.name }
     var description: String {
         inner.description + " Commands run in a sandbox: they can write only inside your assigned paths (and build caches)."
@@ -168,6 +170,12 @@ struct LaneShellTool: AgentTool {
     func execute(parameters: [String: Any]) async throws -> AgentToolResult {
         guard let command = parameters["command"] as? String else { return try await inner.execute(parameters: parameters) }
         var wrapped = parameters
+        if !allowBackground {
+            if parameters["background"] as? Bool == true {
+                return .error(toolCallId: "", toolName: name, message: "Check-only mode runs commands to completion; background servers are not available.")
+            }
+            wrapped["background"] = false
+        }
         wrapped["command"] = Sandbox.wrap(command, profile: profile)
         return try await inner.execute(parameters: wrapped)
     }
