@@ -25,9 +25,11 @@ struct Settings {
 
     static var globalFile: URL { configDirectory.appendingPathComponent(".env") }
 
-    init(projectDirectory: URL) {
+    /// `trustedProject: false` leaves the project's .env out (Trust.swift):
+    /// a cloned repository's SAK_AUTO=1 or OLLAMA_HOST must not apply unasked.
+    init(projectDirectory: URL, trustedProject: Bool = true) {
         // Lowest priority first, so later files overwrite earlier ones.
-        let files = [Self.globalFile, projectDirectory.appendingPathComponent(".env")]
+        let files = [Self.globalFile] + (trustedProject ? [projectDirectory.appendingPathComponent(".env")] : [])
         for file in files {
             guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
             values.merge(Self.parse(text)) { _, new in new }

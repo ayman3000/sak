@@ -11,6 +11,16 @@ struct SessionOptions {
     var readOnly = false
     var maxTurns = 30
     var console = Console()
+    /// Whether the project's own .sak/mcp.json may start its servers (Trust.swift).
+    var trustedProject = true
+    /// --no-mcp: no MCP servers at all this run.
+    var noMCP = false
+    /// --tools: only these tools (empty: none at all); nil: all of them.
+    var tools: [String]? = nil
+    /// --effort: how hard a thinking model thinks; nil: the model's default.
+    var effort: LLMReasoningEffort? = nil
+    /// --context: the window in tokens, over what sak works out.
+    var context: Int? = nil
 }
 
 /// Counters for one request and for the whole session. Written from the
@@ -188,6 +198,15 @@ final class Session {
     private(set) var tools: [any AgentTool] = []
     let stats = Stats()
     let approvals = Approvals()
+    /// The model's task list (the todo tool), checked when it says it's done.
+    let todo = TodoList()
+    /// Servers run_shell left running in the background (/jobs).
+    let jobs = Jobs()
+    /// The `## Gate` command from naseem/rules.md, when there is one.
+    let gate: Gate?
+    /// Where finished tool output is set aside (the ContextManager's store),
+    /// per folder, so a chat continued with -c can still read it back.
+    let artifacts: any ArtifactStore
     let context: ProjectContext
     /// The model's context window in use, and where the number came from.
     private(set) var window: (tokens: Int, source: ModelWindows.Source) = (0, .assumed)
@@ -202,19 +221,13 @@ final class Session {
         self.choice = choice
         self.options = options
         self.context = ProjectContext(projectDirectory: cwd, settings: settings)
-        self.mcp = await MCPServers.connect(projectDirectory: cwd, readOnly: options.readOnly, withNaseem: settings["SAK_NASEEM"] != "0")
-        (self.agent, self.provider) = try await Self.makeAgent(settings: settings, cwd: cwd, choice: choice, options: options,
-                                                               context: context, stats: stats, approvals: approvals, mcp: mcp)
+        self.gate = options.readOnly ? nil : Gate.load(projectDirectory: cwd)
+        self.artifacts = Compactor.artifactStore(for: cwd)
+        self.mcp = options.noMCP ? MCPServers.Connected() : await MCPServers.connect(projectDirectory: cwd, readOnly: options.readOnly, withNaseem: settings["SAK_NASEEM"] != "0",
+                                            trustedProject: options.trustedProject)
+        (self.agent, self.provider, self.window) = try await Self.makeAgent(settings: settings, cwd: cwd, choice: choice, options: options,
+                                                               context: context, stats: stats, approvals: approvals, todo: todo, jobs: jobs, gate: gate, artifacts: artifacts, mcp: mcp)
         self.tools = await agent.registeredTools()
-        await fitWindow()
-    }
-
-    /// Size the conversation to the model's real window (ModelWindows).
-    private func fitWindow() async {
-        let listed = await ModelWindows.listed(from: provider)
-        let picked = ModelWindows.pick(model: choice.model, provider: choice.provider, listed: listed)
-        agent.conversation.contextWindow = picked.window
-        window = (picked.window, picked.source)
     }
 
     // MARK: - Switching
@@ -222,14 +235,21 @@ final class Session {
     /// Use a different provider/model. The conversation so far comes along.
     func switchTo(_ newChoice: ModelChoice) async throws {
         let history = agent.conversation.allMessages().filter { $0.role != .system }
-        let (newAgent, newProvider) = try await Self.makeAgent(settings: settings, cwd: cwd, choice: newChoice, options: options,
-                                                               context: context, stats: stats, approvals: approvals, mcp: mcp)
+        let (newAgent, newProvider, newWindow) = try await Self.makeAgent(settings: settings, cwd: cwd, choice: newChoice, options: options,
+                                                               context: context, stats: stats, approvals: approvals, todo: todo, jobs: jobs, gate: gate, artifacts: artifacts, mcp: mcp)
         newAgent.conversation.replaceNonSystemMessages(history)
         agent = newAgent
         provider = newProvider
+        window = newWindow
         choice = newChoice
         tools = await agent.registeredTools()
-        await fitWindow()
+    }
+
+    /// /effort: a new agent at this effort, with the conversation so far.
+    func setEffort(_ effort: LLMReasoningEffort?) async throws {
+        let before = options.effort
+        options.effort = effort
+        do { try await switchTo(choice) } catch { options.effort = before; throw error }
     }
 
     func setAutoApprove(_ on: Bool) async {
@@ -244,9 +264,14 @@ final class Session {
 
     func run(_ prompt: String, streamTo stream: Bool = true, interrupts: Interrupts? = nil) async -> RunOutcome {
         stats.beginRequest()
+        todo.beginRequest()
+        gate?.beginRequest()
         stats.streamed("\n")
         let agent = self.agent
         let stats = self.stats
+        let todo = self.todo
+        let gate = self.gate
+        let console = self.console
         // Markdown becomes bold/code/bullets on a terminal; raw everywhere else.
         let renderer = Console.stdoutColor && stream ? SharedRenderer() : nil
         @Sendable func emit(_ text: String) {
@@ -262,13 +287,32 @@ final class Session {
         // the agent's flag alone is only checked between steps.
         let consumer = Task { () -> (String, Error?) in
             var response = ""
+            var next: String? = prompt
             do {
-                for try await chunk in agent.runStreaming(prompt) {
-                    response += chunk
-                    if stream { emit(renderer?.push(chunk) ?? chunk) }
+                while let message = next {
+                    next = nil
+                    for try await chunk in agent.runStreaming(message) {
+                        response += chunk
+                        if stream { emit(renderer?.push(chunk) ?? chunk) }
+                    }
+                    if stream, let renderer { emit(renderer.finish()) }
+                    if Task.isCancelled { return (response, AgentError.cancelled) }
+                    // Said it was done with steps of its plan still open: back
+                    // once, to finish them or say which it is leaving and why
+                    // (rak's finish check). Not after a "no": that waits for the person.
+                    if stats.deniedTools.isEmpty, let note = todo.openNote() {
+                        if !stats.streamEndedWithNewline { emit("\n") }
+                        console.progress("  (steps of the task list are still open — asking the model to finish them)", .dim)
+                        response += "\n\n"
+                        next = note
+                    } else if stats.deniedTools.isEmpty, let note = gate?.takeNote() {
+                        // Edited, and the project's gate hasn't run since (Gate.swift).
+                        if !stats.streamEndedWithNewline { emit("\n") }
+                        console.progress("  (the project's gate hasn't run since the last edit — asking the model to run it)", .dim)
+                        response += "\n\n"
+                        next = note
+                    }
                 }
-                if stream, let renderer { emit(renderer.finish()) }
-                if Task.isCancelled { return (response, AgentError.cancelled) }
                 return (response, nil)
             } catch {
                 return (response, Task.isCancelled ? AgentError.cancelled : error)
@@ -294,6 +338,31 @@ final class Session {
     }
 
     /// What the model reads in place of a refused tool's result.
+    /// One question at a time: writing helpers run side by side and may ask together.
+    nonisolated static let promptLock = NSLock()
+
+    /// Asks the person about one tool call in the terminal and records an
+    /// "always" answer in `approvals`. `what` is the call as shown.
+    nonisolated static func ask(_ what: String, tool: String, server: String?, approvals: Approvals,
+                                newLineFirst: Bool = false) -> ApprovalAnswer {
+        promptLock.withLock {
+            // An "always" given while this one waited for the lock counts.
+            if approvals.isAuto || approvals.isAllowed(tool: tool, server: server) { return .once }
+            let scope = server.map { "  [s] all \($0) tools" } ?? ""
+            let question = (newLineFirst ? "\n" : "")
+                + "? allow \(what)\n  [y]es  [n]o  [a]lways for \(tool)\(scope)  [A] everything this session › "
+            FileHandle.standardError.write(Data((Console.stderrColor ? Style.yellow.apply(question) : question).utf8))
+            let answer = ApprovalAnswer(Swift.readLine() ?? "", hasServer: server != nil)
+            switch answer {
+            case .alwaysTool: approvals.allow(tool: tool)
+            case .alwaysServer: if let server { approvals.allow(server: server) }
+            case .everything: approvals.allowEverything()
+            case .once, .no: break
+            }
+            return answer
+        }
+    }
+
     nonisolated static let refusalNote = "Not run: the user said no to this. Do not retry it and do not do the same thing "
         + "another way. Wait for the user's next message."
 
@@ -308,20 +377,52 @@ final class Session {
     // MARK: - Building the agent
 
     private static func makeAgent(settings: Settings, cwd: URL, choice: ModelChoice, options: SessionOptions,
-                                  context: ProjectContext, stats: Stats, approvals: Approvals,
-                                  mcp: MCPServers.Connected) async throws -> (Agent, any LLMProvider) {
+                                  context: ProjectContext, stats: Stats, approvals: Approvals, todo: TodoList, jobs: Jobs, gate: Gate?,
+                                  artifacts: any ArtifactStore,
+                                  mcp: MCPServers.Connected) async throws
+        -> (Agent, any LLMProvider, (tokens: Int, source: ModelWindows.Source)) {
         let provider = try choice.provider.makeProvider(model: choice.model, settings: settings)
-        let tools = makeTools(settings: settings, cwd: cwd, readOnly: options.readOnly) + mcp.tools
+        var delegate = DelegateTool(kind: choice.provider, model: choice.model, settings: settings, cwd: cwd,
+                                    effort: options.effort, allowed: options.tools, console: options.console)
+        delegate.readOnly = options.readOnly
+        delegate.approvals = approvals
+        delegate.stats = stats
+        delegate.gate = gate
+        delegate.jobs = jobs
+        let tools = Self.only(options.tools, from: makeTools(settings: settings, cwd: cwd, readOnly: options.readOnly, todo: todo)
+                              + [delegate] + mcp.tools)
+
+        // The model's real window (ModelWindows), known before the agent is
+        // built: the context settings depend on it.
+        let listed = await ModelWindows.listed(from: provider)
+        let picked = ModelWindows.pick(model: choice.model, provider: choice.provider, listed: listed)
+        let window = options.context ?? picked.window
 
         let agent = Agent(config: AgentConfig(
             provider: provider,
             model: choice.model,
+            reasoningEffort: options.effort,
             systemPrompt: systemPrompt(cwd: cwd, readOnly: options.readOnly, context: context),
-            maxTurns: options.maxTurns,
-            contextWindow: ModelWindows.fallback(choice.provider),   // fitted to the model right after (fitWindow)
-            maxMessages: 400,
+            // --tools none: just the model, one call per request.
+            maxTurns: options.tools == [] ? 0 : options.maxTurns,
+            contextWindow: window,
+            // Compaction bounds the history; this cap is only a backstop.
+            maxMessages: 2_000,
             tools: tools,
-            autonomousMode: options.autoApprove
+            // Naseem's context handling (SwiftAgentKit's ContextManager): finished
+            // tool output is set aside, readable again with artifact_read, and the
+            // whole conversation is kept rather than trimmed (Compactor.swift).
+            contextManager: Compactor.manager(store: artifacts, window: window, toolTokens: Compactor.toolTokens(tools)),
+            autonomousMode: options.autoApprove,
+            // A reply's calls run together when every one of them is safe to
+            // (reads, and delegate: writing helpers guard their own paths);
+            // a batch with an edit or a command stays in the model's order.
+            // Off by default in SwiftAgentKit, so writing helpers asked for in
+            // one reply ran one after the other (2026-12-01).
+            parallelToolCalls: true,
+            // Near the window's end, the older middle becomes one summary.
+            contextCompactor: Compactor(provider: provider, model: choice.model, todo: todo, maxChars: 60_000),
+            compactAtFraction: Compactor.atFraction
         ))
 
         if let skills = context.skillStore {
@@ -360,17 +461,11 @@ final class Session {
                 console.progress("  \(call.name) needs approval and there's no terminal to ask — stopping", .yellow)
                 return refuse("Not run: this needs the user's approval and nobody is here to give it. Do not try another way.")
             }
-            let scope = server.map { "  [s] all \($0) tools" } ?? ""
-            let question = (stats.streamEndedWithNewline ? "" : "\n")
-                + "? allow \(describe(call))\n  [y]es  [n]o  [a]lways for \(call.name)\(scope)  [A] everything this session › "
-            FileHandle.standardError.write(Data((Console.stderrColor ? Style.yellow.apply(question) : question).utf8))
-            let answer = ApprovalAnswer(Swift.readLine() ?? "", hasServer: server != nil)
+            let answer = Self.ask(describe(call), tool: call.name, server: server, approvals: approvals,
+                                  newLineFirst: !stats.streamEndedWithNewline)
             stats.streamed("\n")   // the answer ended the line
             switch answer {
-            case .once: break
-            case .alwaysTool: approvals.allow(tool: call.name)
-            case .alwaysServer: if let server { approvals.allow(server: server) }
-            case .everything: approvals.allowEverything()
+            case .once, .alwaysTool, .alwaysServer, .everything: break
             case .no:
                 // "No" means stop and wait for the person, as in one-shot mode:
                 // left running, the model tries the same change another way
@@ -396,8 +491,19 @@ final class Session {
                 watch.started(call, console: console)
             case .toolExecutionFinished(let call, let result):
                 watch.finished(call)
+                let shellCommand = call.name == "run_shell" ? call.parameters["command"].map { String(describing: $0.value) } : nil
+                if let shellCommand {
+                    gate?.noteShell(shellCommand)
+                    if !result.isError { jobs.record(command: shellCommand, result: result.result) }
+                }
+                if ["edit_file", "write_file", "patch_file"].contains(call.name), !result.isError, !stats.deniedTools.contains(call.name) {
+                    gate?.noteEdit()
+                }
                 if stats.deniedTools.contains(call.name) {
                     console.progress("  ✗ not allowed", .yellow)
+                } else if call.name == "todo", !result.isError {
+                    // The plan, one step a line: squeezed onto one line it can't be read.
+                    for line in result.result.split(separator: "\n").dropFirst() { console.progress("  \(line)", .dim) }
                 } else {
                     console.progress("  \(result.isError ? "✗" : "✓") \(oneLine(result.result))", result.isError ? .red : .dim)
                 }
@@ -413,17 +519,33 @@ final class Session {
                 break
             }
         }
-        return (agent, provider)
+        agent.conversation.contextWindow = window
+        return (agent, provider, (window, picked.source))
     }
 
-    static func makeTools(settings: Settings, cwd: URL, readOnly: Bool) -> [any AgentTool] {
+    /// Pure — unit-tested. --tools: only the named ones, in the order they
+    /// were built; nil keeps them all.
+    nonisolated static func only(_ names: [String]?, from tools: [any AgentTool]) -> [any AgentTool] {
+        guard let names else { return tools }
+        return tools.filter { names.contains($0.name) }
+    }
+
+    /// Pure — unit-tested. Names given to --tools that no tool has, for a
+    /// warning: a typo would otherwise just quietly drop the tool.
+    nonisolated static func unknownTools(_ names: [String]?, available: [String]) -> [String] {
+        (names ?? []).filter { !available.contains($0) }
+    }
+
+    nonisolated static func makeTools(settings: Settings, cwd: URL, readOnly: Bool, todo: TodoList = TodoList()) -> [any AgentTool] {
         // File tools may only touch the folder sak was started in.
         let policy = FileToolPolicy(allowedRoots: [cwd])
         var tools: [any AgentTool] = [
             ListDirTool(policy: policy),
             SearchFilesTool(policy: policy),
             FileReadTool(policy: policy),
+            CodeMapTool(policy: policy),
             FetchURLTool(),
+            TodoTool(list: todo),
         ]
         if !readOnly {
             tools += [
@@ -438,15 +560,48 @@ final class Session {
         return tools
     }
 
-    private static func systemPrompt(cwd: URL, readOnly: Bool, context: ProjectContext) -> String {
+    /// The standing instructions. The lines after "Make the code pass the
+    /// tests" came back from rak (sak's Rust sibling), each from a failure seen
+    /// on benchmark tasks: claims of checks never run, a missed detail of the
+    /// request, a changed signature the grader called, a test that encoded the
+    /// model's own misreading, and work past the point of done.
+    nonisolated static func systemPrompt(cwd: URL, readOnly: Bool, context: ProjectContext) -> String {
         var prompt = """
         You are sak, a coding agent working in a terminal on macOS, built on SwiftAgentKit.
         The project folder is \(cwd.path). Relative paths resolve there.
-        Look before you change: list and read files first. Make focused edits.
+        Look before you change: list and read files first. Make focused edits. In a large or unfamiliar \
+        project, start with code_map, then read only the lines you need.
+        For a task with several steps, start with a short plan in the todo tool: each step a requirement of the \
+        request you can check. Keep thinking short; the plan is where it goes. Tick steps off as you go; when all \
+        are done and checked, answer.
+        Sub-agents (the delegate tool): use them when a task splits into independent parts. Parts that change \
+        different folders or files (frontend and backend, code and docs) go to writing helpers side by side: \
+        several delegate calls in one reply, each with `task` and its own `writes` paths, which must not overlap. \
+        Research whose steps you don't need to see (a sweep over many files, how something works across the \
+        codebase) goes to read-only helpers (`questions`). Don't delegate a small or one-file change, or parts \
+        that depend on each other's results: do those yourself. A helper sees nothing of this conversation: give \
+        it the whole task and its context. When writers finish, read each report, then build or test the combined \
+        result yourself before saying it works.
         After changing code, build or test it with run_shell when that makes sense.
+        Save steps: make independent tool calls together in one reply, and put related shell commands in one \
+        run_shell call (a && b) instead of one call each.
         Answer concisely; Markdown is fine (headings, bullets, code).
         Make the code pass the tests, never the tests pass the code: don't edit or delete a test you were asked to \
         make pass; adding a test is fine. If a test looks wrong, say so and stop.
+        Report only what happened: say you ran, tested or verified something only if a command you ran in this \
+        conversation did it, and say whether it passed. A screenshot or log you have not looked at checks nothing. \
+        Say plainly what you could not check, and why.
+        Before you answer, read the request again and check each thing it asks for against what you made: \
+        names, paths, formats, and the cases it mentions. Fix what is missing.
+        Code others will call is a contract: keep the names, arguments and file layout that the request, the \
+        docs or the code's own structure imply, and the usual form for that kind of code; don't change a \
+        signature because another form scored better in your own check.
+        When the request describes symptoms or rules, check each one with a case built from its own words, not \
+        from your idea of the bug; a test you wrote checks only your reading. Where the docs and the code \
+        disagree, the docs win unless the request says otherwise.
+        Know when you are done: once what was asked works and you have checked it, stop and answer. Don't take \
+        on work nobody asked for (speed-ups, extra cases, polish, deeper tests of what already passes); name it \
+        in your summary as a possible next step instead.
         Finish with a short summary of what you did.
         """
         if readOnly {
@@ -469,6 +624,11 @@ func describe(_ call: AgentToolCall, compact: Bool = false) -> String {
     if compact, call.name == "edit_file", let path = str("path") {
         let old = str("old_text") ?? "", new = str("new_text") ?? ""
         return "edit_file \(path)  (\(old.split(separator: "\n", omittingEmptySubsequences: false).count) → \(new.split(separator: "\n", omittingEmptySubsequences: false).count) lines)"
+    }
+    if compact, call.name == "todo" {
+        // The list itself is shown under the call, one step a line.
+        let steps = (p["steps"]?.value as? [Any] ?? []).compactMap(TodoList.parse)
+        return "todo  (\(steps.filter { $0.status == .done }.count)/\(steps.count) done)"
     }
     if compact, call.name == "write_file", let path = str("path") {
         return "write_file \(path)  (\((str("content") ?? "").utf8.count) bytes)"

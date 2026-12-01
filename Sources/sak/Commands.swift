@@ -12,13 +12,15 @@ struct Commands {
     var console: Console { session.console }
 
     static let help: [(String, String)] = [
-        ("/model [name|number]", "show or switch the model (no name: pick from a list)"),
-        ("/provider [name] [model]", "switch provider: ollama, anthropic, openai, gemini, openrouter"),
+        ("/model [name]", "show or switch the model (no name: pick from a list)"),
+        ("/provider [name] [model]", "show or switch the provider (no name: pick from a list)"),
         ("/providers", "list providers and which ones have a key"),
         ("/tools", "list the tools the agent can use"),
         ("/mcp", "the MCP servers from mcp.json and their tools"),
         ("/skills", "list the skills the agent can load"),
         ("/notes", "show the project notes sak loaded"),
+        ("/effort [level]", "how hard a thinking model thinks: none to max (no level: pick)"),
+        ("/jobs [stop N|all]", "servers started in the background; stop one or all"),
         ("/yes", "toggle auto-approve for edits and shell commands"),
         ("/usage", "tokens and tool calls so far"),
         ("/save [name]", "save this conversation"),
@@ -32,7 +34,7 @@ struct Commands {
     /// must leave alone when Enter is pressed.
     static let known: Set<String> = [
         "/help", "/?", "/model", "/m", "/models", "/provider", "/p", "/providers", "/tools", "/mcp", "/skills",
-        "/notes", "/yes", "/auto", "/usage", "/cost", "/save", "/resume", "/load", "/clear", "/reset", "/new",
+        "/notes", "/effort", "/jobs", "/yes", "/auto", "/usage", "/cost", "/save", "/resume", "/load", "/clear", "/reset", "/new",
         "/exit", "/quit", "/q",
     ]
 
@@ -51,6 +53,8 @@ struct Commands {
         case "mcp": showMCP()
         case "skills": await listSkills()
         case "notes": showNotes()
+        case "effort": await effort(args)
+        case "jobs": await jobs(args)
         case "yes", "auto": await toggleAutoApprove()
         case "usage", "cost": await showUsage()
         case "save": await save(args)
@@ -90,45 +94,67 @@ struct Commands {
         await switchTo(ModelChoice(provider: session.choice.provider, model: args))
     }
 
-    /// Lists the provider's models and lets the user pick one by number.
+    /// Lets the person pick one of the provider's models with the arrow keys
+    /// (typing narrows the list; a name it doesn't list can be typed and used).
     private func pickModel() async {
-        guard let models = await fetchModels() else { return }
-        if models.isEmpty { return }
-        console.out(console.styled("Pick a number, or Enter to keep the current model:", .dim))
-        guard let answer = LineEditor.readLine(prompt: "model › ")?.trimmingCharacters(in: .whitespaces),
-              !answer.isEmpty else { return }
-        if let n = Int(answer), (1...models.count).contains(n) {
-            await switchTo(ModelChoice(provider: session.choice.provider, model: models[n - 1].id))
-        } else {
-            await switchTo(ModelChoice(provider: session.choice.provider, model: answer))
+        guard let model = await pickModel(of: session.choice.provider, current: session.choice.model),
+              model != session.choice.model else { return }   // Esc, or the model already in use
+        await switchTo(ModelChoice(provider: session.choice.provider, model: model))
+    }
+
+    /// One of `kind`'s models, picked with the arrow keys; nil when the
+    /// person cancels or the list can't be had.
+    private func pickModel(of kind: ProviderKind, current: String?) async -> String? {
+        guard let models = await chatModels(kind), !models.isEmpty else { return nil }
+        let start = models.firstIndex { $0.id == current }
+        switch Picker.pick(Self.modelChoices(models), start: start, allowTyped: true) {
+        case .item(let i): return models[i].id
+        case .typed(let name): return name
+        case .cancelled: return nil
         }
     }
 
-    private func listModels() async { _ = await fetchModels() }
+    /// Pure — unit-tested. A row per model: its id, and its window when the provider says.
+    nonisolated static func modelChoices(_ models: [LLMModelInfo]) -> [Picker.Choice] {
+        models.map { info in
+            Picker.Choice(name: info.id, note: info.contextWindow.map { Self.tokens($0) } ?? "")
+        }
+    }
 
-    /// Prints a numbered list of the current provider's models; nil if listing failed.
-    private func fetchModels() async -> [LLMModelInfo]? {
-        let kind = session.choice.provider
+    /// 262144 → "262K", 1048576 → "1M".
+    nonisolated static func tokens(_ n: Int) -> String {
+        n >= 1_000_000 ? "\(n / 1_000_000)M" : n >= 1_000 ? "\(n / 1_000)K" : "\(n)"
+    }
+
+    private func listModels() async {
+        guard var models = await chatModels(session.choice.provider) else { return }
+        if models.count > 60 {
+            // OpenRouter lists hundreds; keep the list readable.
+            console.out(console.styled("(\(models.count) models — showing the first 60; /model lets you search them all)", .dim))
+            models = Array(models.prefix(60))
+        }
+        for info in models {
+            let marker = info.id == session.choice.model ? console.styled(" ← current", .green) : ""
+            let window = info.contextWindow.map { console.styled("  \(Self.tokens($0))", .dim) } ?? ""
+            console.out("  \(info.id)\(window)\(marker)")
+        }
+    }
+
+    /// A provider's models that can chat, by name: no embedding, image or
+    /// speech models.
+    nonisolated static func chatModels(_ kind: ProviderKind, settings: Settings) async throws -> [LLMModelInfo] {
+        let provider = try kind.makeProvider(model: kind.defaultModel ?? "", settings: settings)
+        return try await provider.availableModels().filter { info in
+            !info.capabilities.contains(.embeddings) && !info.categories.contains(.embedding)
+                && !info.id.localizedCaseInsensitiveContains("embed")
+                && !info.capabilities.contains(.imageGeneration) && !info.capabilities.contains(.textToSpeech)
+        }.sorted { $0.id < $1.id }
+    }
+
+    /// `kind`'s chat models, or nil (said) when listing failed.
+    private func chatModels(_ kind: ProviderKind) async -> [LLMModelInfo]? {
         do {
-            let provider = try kind.makeProvider(model: session.choice.model, settings: session.settings)
-            // Only models that can chat: no embedding, image or speech models.
-            var models = try await provider.availableModels().filter { info in
-                !info.capabilities.contains(.embeddings) && !info.categories.contains(.embedding)
-                    && !info.id.localizedCaseInsensitiveContains("embed")
-                    && !info.capabilities.contains(.imageGeneration) && !info.capabilities.contains(.textToSpeech)
-            }
-            models.sort { $0.id < $1.id }
-            if models.count > 60 {
-                // OpenRouter lists hundreds; keep the list readable.
-                console.out(console.styled("(\(models.count) models — showing the first 60; type any id to use it)", .dim))
-                models = Array(models.prefix(60))
-            }
-            for (i, info) in models.enumerated() {
-                let marker = info.id == session.choice.model ? console.styled(" ← current", .green) : ""
-                let window = info.contextWindow.map { console.styled("  \($0 / 1000)k", .dim) } ?? ""
-                console.out("  \(String(i + 1).leftPad(3)). \(info.id)\(window)\(marker)")
-            }
-            return models
+            return try await Self.chatModels(kind, settings: session.settings)
         } catch {
             console.out(console.styled("Couldn't list \(kind.displayName) models: \(error)", .yellow))
             console.out(console.styled("You can still switch by name: /model <name>", .dim))
@@ -139,15 +165,57 @@ struct Commands {
     private func provider(_ args: String) async {
         let words = args.split(separator: " ").map(String.init)
         guard let first = words.first else {
-            listProviders()
+            console.out("Provider: \(console.styled(session.choice.provider.displayName, .bold))")
+            let kinds = ProviderKind.allCases
+            let current = kinds.firstIndex(of: session.choice.provider)
+            guard case .item(let i) = Picker.pick(Self.providerChoices(settings: session.settings), start: current, allowTyped: false),
+                  kinds[i] != session.choice.provider else { return }
+            await switchProvider(kinds[i], model: nil)
             return
         }
         guard let kind = ProviderKind(alias: first) else {
             console.out(console.styled("Unknown provider '\(first)'. Try: \(ProviderKind.allCases.map(\.rawValue).joined(separator: ", "))", .yellow))
             return
         }
-        let model = words.count > 1 ? words[1] : kind.defaultModel
-        await switchTo(ModelChoice(provider: kind, model: model))
+        await switchProvider(kind, model: words.count > 1 ? words[1] : nil)
+    }
+
+    /// To `kind`, on `model`, else the model last used there, else its
+    /// default; with neither (Groq, LM Studio…), the person picks one now.
+    private func switchProvider(_ kind: ProviderKind, model: String?) async {
+        if let model = model ?? Self.model(for: kind, settings: session.settings) {
+            await switchTo(ModelChoice(provider: kind, model: model))
+            return
+        }
+        if let reason = kind.unavailableReason(in: session.settings) {
+            console.out(console.styled("Can't switch: \(kind.displayName) \(reason)", .yellow))
+            return
+        }
+        console.out("Provider: \(console.styled(kind.displayName, .bold)) — pick a model")
+        guard let picked = await pickModel(of: kind, current: nil) else { return }
+        await switchTo(ModelChoice(provider: kind, model: picked))
+    }
+
+    /// Pure — unit-tested. A row per provider, saying whether its key is
+    /// set; one without its key is dim (pick it and sak says what to add).
+    nonisolated static func providerChoices(settings: Settings) -> [Picker.Choice] {
+        let labelWidth = ProviderKind.allCases.map(\.label.count).max() ?? 0
+        return ProviderKind.allCases.map { kind in
+            let state = kind.keyName.map { kind.apiKey(in: settings) == nil ? "\($0) not set" : "\($0) set" } ?? "no key needed"
+            return Picker.Choice(name: kind.rawValue,
+                                 note: kind.label.padding(toLength: labelWidth + 2, withPad: " ", startingAt: 0) + state,
+                                 dim: kind.unavailableReason(in: settings) != nil)
+        }
+    }
+
+    /// The model a provider switch lands on: the one last used there, else
+    /// SAK_MODEL when SAK_PROVIDER names it, else the provider's default.
+    nonisolated static func model(for kind: ProviderKind, settings: Settings, saved: ModelChoice? = ModelChoice.saved(),
+                      last: [String: String] = ModelChoice.lastModels()) -> String? {
+        if let saved, saved.provider == kind { return saved.model }
+        if let model = last[kind.rawValue] { return model }
+        if settings["SAK_PROVIDER"].flatMap(ProviderKind.init(alias:)) == kind, let model = settings["SAK_MODEL"] { return model }
+        return kind.defaultModel
     }
 
     private func listProviders() {
@@ -218,6 +286,100 @@ struct Commands {
     }
 
     // MARK: - Approval, usage
+
+    // MARK: - Effort
+
+    nonisolated static let effortLevels: [LLMReasoningEffort] = [.off, .minimal, .low, .medium, .high, .xhigh, .max]
+
+    /// Pure — unit-tested. A typed level ("off" is "none"); nil for anything else.
+    nonisolated static func effortLevel(_ text: String) -> LLMReasoningEffort? {
+        let word = text.trimmingCharacters(in: .whitespaces).lowercased()
+        return word == "off" ? .off : effortLevels.first { $0.rawValue == word }
+    }
+
+    private func effort(_ args: String) async {
+        let current = session.options.effort
+        var level: LLMReasoningEffort?
+        if args.isEmpty {
+            let choices = Self.effortLevels.map { Picker.Choice(name: $0.rawValue) }
+                + [Picker.Choice(name: "default", note: "whatever the model does unasked")]
+            switch Picker.pick(choices, start: current.flatMap(Self.effortLevels.firstIndex(of:)) ?? Self.effortLevels.count,
+                               allowTyped: false) {
+            case .item(let i) where i < Self.effortLevels.count: level = Self.effortLevels[i]
+            case .item: level = nil
+            default:
+                console.out(console.styled("Effort unchanged: \(current?.rawValue ?? "the model's default").", .dim))
+                return
+            }
+        } else if args.lowercased() == "default" {
+            level = nil
+        } else if let typed = Self.effortLevel(args) {
+            level = typed
+        } else {
+            console.out(console.styled("/effort is none, minimal, low, medium, high, xhigh, max or default.", .yellow))
+            return
+        }
+        do {
+            try await session.setEffort(level)
+            console.out("Effort: \(level?.rawValue ?? "the model's default"). The conversation so far is kept.")
+        } catch {
+            console.out(console.styled("Couldn't change the effort: \(error)", .red))
+        }
+    }
+
+    // MARK: - Background jobs
+
+    private func jobs(_ args: String) async {
+        let list = session.jobs.list()
+        let words = args.split(separator: " ").map { $0.lowercased() }
+        if words.isEmpty {
+            guard !list.isEmpty else {
+                console.out("No background jobs in this chat. Servers the agent starts with run_shell in the background show here.")
+                return
+            }
+            Jobs.lines(list).forEach { console.out($0) }
+            console.out(console.styled("/jobs stop N stops one (and what it started); /jobs stop all stops every running one.", .dim))
+            return
+        }
+        guard words.count == 2, words[0] == "stop" else {
+            console.out("Usage: /jobs, /jobs stop N, /jobs stop all")
+            return
+        }
+        let chosen: [Jobs.Info]
+        if words[1] == "all" {
+            chosen = list.filter(\.running)
+            if chosen.isEmpty { console.out("No background job is running."); return }
+        } else if let n = Int(words[1]), list.indices.contains(n - 1) {
+            chosen = [list[n - 1]]
+        } else {
+            console.out("No job \(words[1]): /jobs lists them with their numbers.")
+            return
+        }
+        for info in chosen {
+            let stopped = await session.jobs.stop(info.job.pid)
+            console.out(stopped
+                ? "Stopped pid \(info.job.pid) (\(oneLine(info.job.command, max: 60)))."
+                : console.styled("Couldn't stop pid \(info.job.pid).", .yellow))
+        }
+    }
+
+    /// When the chat ends with servers it started still running: asks whether
+    /// to stop them. Left running, they keep going after sak quits.
+    func offerToStopJobs() async {
+        let running = session.jobs.running()
+        guard !running.isEmpty, isatty(STDIN_FILENO) != 0 else { return }
+        console.out(running.count == 1 ? "1 background job is still running:" : "\(running.count) background jobs are still running:")
+        Jobs.lines(running).forEach { console.out($0) }
+        print("Stop \(running.count == 1 ? "it" : "them")? [y/N] ", terminator: "")
+        fflush(stdout)
+        let answer = (Swift.readLine() ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if answer == "y" || answer == "yes" {
+            for info in running { await session.jobs.stop(info.job.pid) }
+            console.out("Stopped.")
+        } else {
+            console.out(console.styled("Left running: they keep going after sak quits.", .dim))
+        }
+    }
 
     private func toggleAutoApprove() async {
         let on = !session.options.autoApprove

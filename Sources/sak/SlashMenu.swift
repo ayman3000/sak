@@ -13,13 +13,13 @@ import Foundation
 enum SlashMenu {
     struct Command: Equatable {
         var name: String        // "/model"
-        var arguments: String   // "[name|number]"
+        var arguments: String   // "[name]"
         var about: String
     }
 
     // MARK: - Pure (unit-tested)
 
-    /// `Commands.help` rows ("/model [name|number]", "…") → menu commands.
+    /// `Commands.help` rows ("/model [name]", "…") → menu commands.
     static func commands(from help: [(String, String)]) -> [Command] {
         help.map { usage, about in
             let parts = usage.split(separator: " ", maxSplits: 1).map(String.init)
