@@ -1192,3 +1192,57 @@ struct TalkTests {
         #expect(parseArgumentsForTest(["--talk"]).talkLimit == Talk.defaultLimit)
     }
 }
+
+struct AllowedTests {
+    let hour = 3600
+
+    @Test func theHoursSettingReadsANumberOrTheDefault() {
+        #expect(Granted.hours(nil) == 24)
+        #expect(Granted.hours(" 72 ") == 72)
+        #expect(Granted.hours("0") == 0)
+        #expect(Granted.hours("soon") == 24)
+        #expect(Granted.hours("-3") == 24)
+    }
+
+    @Test func aContinuedChatKeepsWhatWasAllowedForADay() {
+        let g = Granted(tools: ["run_shell"], servers: ["chrome-devtools"], since: 1_000)
+        let (kept, line) = g.onContinue(now: 1_000 + 2 * hour, limit: 24)
+        #expect(kept == g)
+        #expect(line == "Still allowed without asking in this chat: run_shell, all of chrome-devtools's tools. /yes off turns asking back on. This lasts 22 hours more.")
+        #expect(g.hoursLeft(now: 1_000 + 24 * hour - 10, limit: 24) == 1)
+    }
+
+    @Test func afterTheTimeOrWithZeroHoursItAsksAgain() {
+        let g = Granted(everything: true, since: 1_000)
+        let late = g.onContinue(now: 1_000 + 25 * hour, limit: 24)
+        #expect(late.kept == Granted())
+        #expect(late.line?.contains("more than 24 hours ago") == true)
+        let never = g.onContinue(now: 1_001, limit: 0)
+        #expect(never.kept == Granted() && never.line?.contains("SAK_ALLOW_HOURS=0") == true)
+        #expect(Granted().onContinue(now: 5, limit: 24).line == nil)   // nothing allowed: nothing said
+    }
+
+    @Test func everythingIsSaidPlainly() {
+        #expect(Granted(everything: true, since: 1).notice?.hasPrefix("You allowed everything in this chat (A)") == true)
+    }
+
+    @Test func theFileRoundTripsAndOddValuesMeanNotAllowed() {
+        let g = Granted(everything: false, tools: ["edit_file", "run_shell"], servers: ["db"], since: 42)
+        #expect(Granted(json: g.json) == g)
+        #expect(Granted(json: ["everything": "yes", "tools": 3]) == Granted())
+    }
+
+    @Test func theFirstAlwaysStartsTheClockAndRestoreReplaces() {
+        let approvals = Approvals()
+        #expect(approvals.granted.since == 0)
+        approvals.allow(tool: "run_shell")
+        let first = approvals.granted.since
+        #expect(first > 0)
+        approvals.allowEverything()
+        #expect(approvals.granted.since == first && approvals.granted.everything)
+        approvals.restore(Granted(tools: ["edit_file"], since: 7))
+        #expect(approvals.isAllowed(tool: "edit_file", server: nil) && !approvals.isAllowed(tool: "run_shell", server: nil))
+        approvals.forgetAll()
+        #expect(!approvals.granted.holdsAnything)
+    }
+}

@@ -322,8 +322,10 @@ if !unknown.isEmpty {
 
 if args.continueLast {
     let name = SavedSessions.defaultName(for: cwd)
-    if await SavedSessions.load(into: session.agent, name: name) {
+    let (found, line) = await session.continueChat(name: name)
+    if found {
         console.progress("(continuing this folder's last chat)")
+        if let line { console.progress(line, .yellow) }
     } else if !oneShot {
         console.progress("(no earlier chat in this folder — starting fresh)")
     }
@@ -462,7 +464,7 @@ chat: while true {
                 : console.styled("error: \(describe(error))", .red))
         }
     }
-    try? await SavedSessions.save(session.agent, name: SavedSessions.defaultName(for: cwd))
+    try? await session.saveChat(name: SavedSessions.defaultName(for: cwd))
 }
 await commands.offerToStopJobs()
 talk?.leave()
