@@ -25,6 +25,8 @@ struct SessionOptions {
     var effort: LLMReasoningEffort? = nil
     /// --context: the window in tokens, over what sak works out.
     var context: Int? = nil
+    /// --talk: this session's place in the folder's room (Talk.swift).
+    var talk: TalkMember? = nil
 }
 
 /// Counters for one request and for the whole session. Written from the
@@ -86,6 +88,8 @@ final class ToolWatch: @unchecked Sendable {
 
     func started(_ call: AgentToolCall, console: Console) {
         let name = call.name
+        // Waiting is wait_message's job: a line every 10 s of a 10-minute wait is noise.
+        if name == Talk.wait { return }
         let task = Task.detached {
             try? await Task.sleep(for: .seconds(5))
             var elapsed = 5
@@ -332,7 +336,8 @@ final class Session {
             FileHandle.standardOutput.write(Data("\n".utf8))
         }
         // Naseem's journal gets a line for work done, never for a question.
-        if !options.readOnly, let kind = ProjectContext.journalKind(toolsRun: stats.toolsThisRequest) {
+        // In a room several agents would each rewrite the journal: none does.
+        if !options.readOnly, options.talk == nil, let kind = ProjectContext.journalKind(toolsRun: stats.toolsThisRequest) {
             let result = failure.map { ($0 as? AgentError) == .cancelled ? "stopped" : "error: \($0)" }
                 ?? Self.lastParagraph(response)
             context.appendJournal(request: prompt, outcome: result, kind: kind)
@@ -402,6 +407,12 @@ final class Session {
         delegate.jobs = jobs
         let tools = Self.only(options.tools, from: makeTools(settings: settings, cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, todo: todo)
                               + [delegate] + mcp.tools)
+            .map { tool -> any AgentTool in
+                // In a room, the file tools can't reach the room's own files.
+                options.talk != nil && ["read_file", "write_file", "edit_file"].contains(tool.name) ? RoomGuardTool(inner: tool, cwd: cwd) : tool
+            }
+            // The message tools stay whatever --tools says: --talk asked for them.
+            + (options.talk.map { [SendMessageTool(member: $0), WaitMessageTool(member: $0)] as [any AgentTool] } ?? [])
 
         // The model's real window (ModelWindows), known before the agent is
         // built: the context settings depend on it.
@@ -413,7 +424,8 @@ final class Session {
             provider: provider,
             model: choice.model,
             reasoningEffort: options.effort,
-            systemPrompt: systemPrompt(cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, context: context),
+            systemPrompt: systemPrompt(cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, context: context)
+                + (options.talk.map { Talk.promptBlock(me: $0.me.name, others: $0.others(), limit: $0.limit) } ?? ""),
             // --tools none: just the model, one call per request.
             maxTurns: options.tools == [] ? 0 : options.maxTurns,
             contextWindow: window,

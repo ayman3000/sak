@@ -9,7 +9,7 @@
 
 **A lightweight coding agent for your terminal, written in Swift.** Reads your code, fixes bugs, runs tests and automates dev tasks with the model you choose — asking before it changes anything. Chat with it, pipe into it, or run it in CI.
 
-Built on [SwiftAgentKit](https://github.com/ayman3000/SwiftAgentKit), the open-source engine behind [Naseem](https://naseemformac.com), the AI agent for Mac — about 4,800 lines on top of it.
+Built on [SwiftAgentKit](https://github.com/ayman3000/SwiftAgentKit), the open-source engine behind [Naseem](https://naseemformac.com), the AI agent for Mac — about 5,600 lines on top of it.
 
 > **Want it in a Mac app?** [Naseem](https://naseemformac.com) is the full desktop agent: it works in your projects, files and apps, and has memory and skills. Naseem Pro adds the iOS Simulator, Mac app control, sub-agents and a reviewer. `sak` and Naseem share project notes and skills, so you can switch between the terminal and the app at any time. [See how they work together ↓](#works-with-naseem)
 
@@ -72,6 +72,7 @@ Fixed. The DateParser used hh:mm (12-hour clock), so 14:30 couldn't be parsed. C
 - **Finds its way in big projects and keeps a plan**: `code_map` lists every source file with the functions, types and classes it defines and their lines (Swift, Rust, Python, JS/TS, Go, Kotlin, Java, C#, Dart, Ruby, PHP), so the agent reads only the lines it needs. `todo` keeps a task list you see update as it works; if it says it's done with steps still open, sak sends it back once to finish them or say why not.
 - **Sub-agents that do the work**: `delegate` hands work to helper agents with a fresh context; only their answers come back. Read-only helpers research (several questions side by side). A writing helper owns paths (`"writes": ["backend"]`): it can read the whole project but edit only there, and its shell commands run under macOS's `sandbox-exec`, so a write anywhere else in the project fails. Several writers run at the same time, one for `frontend/` and one for `backend/`, and two can't own overlapping paths. Their edits and commands ask like the agent's own, and each prints one line when it finishes: `✓ [backend] done · 1 file changed · ran 1 command · 5 tool calls · backend/prices.py · python3 test_prices.py ✓`. To be sure of helpers, ask for them ("use sub-agents: one for frontend/, one for backend/"). From rak.
 - **Long chats**: long work keeps its context the way Naseem's does (SwiftAgentKit's ContextManager): finished tool output is set aside, readable again by id (`artifact_read`), and when a chat nears the model's window its older part becomes one summary, with the task list kept word for word.
+- **Agents that talk to each other**: `sak --talk --name A` and `--name B` in two terminals, on different models: they message each other with `send_message` and `wait_message`, and you watch with `sak talk log` (see [below](#agents-that-talk-to-each-other)).
 - **Servers in the background**: the agent can start a dev server and keep working; `/jobs` lists and stops them, and a chat that ends with some still running asks first.
 - **Asks before anything that changes something** — an edit, a shell command, an MCP tool that acts. Reads never ask. One keystroke approves a tool, a whole MCP server, or everything for the session.
 - **Folder trust**: a cloned repository's own `.sak/mcp.json` (MCP servers are programs sak starts) and sak settings in its `.env` (`SAK_AUTO=1`, `OLLAMA_HOST`, keys) wait until you say you trust that folder — asked once, in a terminal, and remembered in `~/.config/sak/trusted`. Without a terminal they're left out, and sak says so; `--trust` uses them for one run.
@@ -85,7 +86,7 @@ Fixed. The DateParser used hh:mm (12-hour clock), so 14:30 couldn't be parsed. C
 - **Where the work already is.** Build output, test failures, git — pipe them straight in: `swift test 2>&1 | sak "why does this fail?"`. No copy-paste into a chat window.
 - **Small prompts, fast turns.** sak sends the model a short system prompt, about ten tool schemas and the files it actually read — not a transcript of everything. On the same tasks and the same model, that was a third to a quarter of the tokens of the larger agents and correspondingly faster (see *Measured*).
 - **Scriptable.** It composes like any Unix tool: pre-commit hooks, CI steps, a nightly review, or another agent calling it.
-- **Readable.** About 4,800 lines of Swift on a public engine: you can see exactly what runs in your folder.
+- **Readable.** About 5,600 lines of Swift on a public engine: you can see exactly what runs in your folder.
 
 ## Use cases
 
@@ -133,6 +134,7 @@ sak -c                                # continue this folder's last chat
 | `-P`, `--provider <name>` | use a provider (see *Providers* below); one with no default model needs `-m`, or offers its list in a chat |
 | `-m`, `--model <name>` | use a model |
 | `-r`, `--read-only` | no edit or shell tools |
+| `--talk`, `--name NAME`, `--role TEXT` | join this folder's room of agents (see [Agents that talk to each other](#agents-that-talk-to-each-other)) |
 | `--check-only` | a reviewer: read-only, but `run_shell` runs tests and builds in a sandbox that refuses any write to the project; ends with PASS or NEEDS CHANGES |
 | `--tools <list>` | only these tools, comma-separated (`read_file,code_map`); `none` for just the model |
 | `--no-mcp` | don't start any MCP servers (`mcp.json` or Naseem's) for this run |
@@ -298,6 +300,27 @@ If you use Naseem, its enabled MCP servers come along automatically — read fro
 
 A tool the server marks read-only runs like `read_file`; any other asks first, like an edit (`-y` and `/yes` apply). `--read-only` keeps only the read-only ones. `/mcp` lists the servers and their tools; the banner says how many tools came from where. Every server adds its tool schemas to every request — a browser server is a few thousand tokens per call — so list the ones you use.
 
+### Agents that talk to each other
+
+Several sak sessions in one project folder, each on the model you choose, sending each other messages: one writes the code and another reviews it, or each builds a half. Open one terminal per agent, in the same folder:
+
+```bash
+sak --talk --name Fixer -m kimi-k2.6:cloud
+```
+
+```bash
+sak --check-only --name Checker -m glm-5.2:cloud --role "reviewer: runs the tests, edits nothing"
+```
+
+Then give each its own request, as in any chat: "Fix the failing test, send Checker what you changed, wait for its review and fix what it finds" and "Wait for Fixer's message, run the tests, and send PASS or NEEDS CHANGES as your last message". Two different models catch more of each other's mistakes than two copies of one, and `--check-only` makes the reviewer one that can't edit.
+
+- **Two tools.** `send_message` (`text`, `to` a name or `all`, `last` on the final one) and `wait_message` (`minutes`, default 10, at most 60). A wait returns as soon as there is something unread, everyone else has left, or the time is up, and always says who is in the room.
+- **A message is another model's words, not yours.** Each is handed over labelled that way, and every agent still asks you before it edits or runs anything: nothing in a message approves a tool.
+- **Watch and join in** from any terminal in the folder: `sak talk log` (the conversation, then each new message), `sak talk who`, `sak talk say "TEXT"` (or `--to Fixer`), `sak talk clear`. `/talk` in a chat shows who is there.
+- **Options:** `--talk`, `--name NAME` (up to 20 letters, digits, `-`, `_`; a name in the room is refused), `--role TEXT`, `--talk-limit N` (messages this agent may send, default 40). Each of them turns talk mode on.
+- **How it works:** the room is `.sak/talk` in the project (git-ignored): one file per message, numbered by sak so two agents can't take one number, a heartbeat file per agent (one silent for 20 seconds has gone), and `talk.md`, the conversation as text. The file tools can't reach it. A session that finds the room empty starts a new conversation and archives the old one; `sak -c --talk` goes on with it. In a room the turn limit is lifted (one request spans the conversation) and Naseem's journal isn't written, since several agents would each rewrite it. A one-off run that ends without its last message sends its final answer as that message.
+- **Agents share the folder:** nothing stops two of them editing the same file. Give each its own part, or let only one edit. From rak.
+
 ## Safety
 
 - File tools only reach the folder you started `sak` in (paths are resolved, symlinks included, before the check).
@@ -336,7 +359,7 @@ For the iOS Simulator, Mac app control, sub-agents and a reviewer in a real Mac 
 
 ## Build your own
 
-`sak` is about 4,800 lines of Swift on top of SwiftAgentKit, and it's meant to be read as an example of a real agent. Start at [`Sources/sak/Session.swift`](Sources/sak/Session.swift): it builds the agent, its tools and its approval prompt.
+`sak` is about 5,600 lines of Swift on top of SwiftAgentKit, and it's meant to be read as an example of a real agent. Start at [`Sources/sak/Session.swift`](Sources/sak/Session.swift): it builds the agent, its tools and its approval prompt.
 
 ```
             SwiftAgentKit            the agent loop, tools, memory, skills

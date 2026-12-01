@@ -23,6 +23,13 @@ struct Arguments {
     var readOnly = false
     var checkOnly = false
     var maxTurns = 30
+    /// --turns was given (talk mode otherwise lifts the limit).
+    var turnsGiven = false
+    /// --talk (or --name, --role, --talk-limit): join this folder's room.
+    var talk = false
+    var talkName: String?
+    var talkRole = ""
+    var talkLimit = Talk.defaultLimit
     var json = false
     var quiet = false
     var continueLast = false
@@ -73,6 +80,11 @@ func usage() -> String {
       --tools LIST          only these tools, comma-separated (read_file,search_files);
                             none: no tools at all, just the model
       --no-mcp              don't start the MCP servers (mcp.json, Naseem's) for this run
+      --talk                join this folder's room: agents in one folder message each other
+                            (send_message, wait_message; see `sak talk --help`)
+      --name NAME           this agent's name in the room (implies --talk)
+      --role TEXT           one line the other agents see next to the name
+      --talk-limit N        messages this agent may send (default 40; 0: no limit)
       -c, --continue        continue this folder's last chat
       -C, --cwd DIR         the project folder (default: where sak was started)
       --json                print one JSON result (for scripts); progress → stderr
@@ -122,6 +134,15 @@ func parseArguments(_ argv: [String] = Array(CommandLine.arguments.dropFirst()))
         case "-y", "--yes", "--auto": parsed.autoApprove = true
         case "-r", "--read-only": parsed.readOnly = true
         case "--check-only": (parsed.readOnly, parsed.checkOnly) = (true, true)
+        case "--talk": parsed.talk = true
+        case "--name":
+            guard let value = args.popFirst() else { usageError("--name needs a name") }
+            (parsed.talk, parsed.talkName) = (true, value)
+        case "--role":
+            guard let value = args.popFirst() else { usageError("--role needs a line of text") }
+            (parsed.talk, parsed.talkRole) = (true, value)
+        case "--talk-limit":
+            (parsed.talk, parsed.talkLimit) = (true, number(arg, args.popFirst(), min: 0))
         case "-c", "--continue": parsed.continueLast = true
         case "--json": parsed.json = true
         case "--trust": parsed.trust = true
@@ -144,6 +165,7 @@ func parseArguments(_ argv: [String] = Array(CommandLine.arguments.dropFirst()))
         case "--turns", "--max-turns":
             let n = number(arg, args.popFirst(), min: 0)
             parsed.maxTurns = n == 0 ? unlimitedTurns : n
+            parsed.turnsGiven = true
         case "-v", "-V", "--version":
             print("sak \(version)")
             exit(0)
@@ -189,6 +211,12 @@ func resolveChoice(_ args: Arguments, settings: Settings, saved: ModelChoice? = 
 }
 
 // MARK: - Start
+
+// `sak talk log|who|say|clear`: the person's side of a room (Talk.swift).
+if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "talk",
+   TalkCommand.isCommand(Array(CommandLine.arguments.dropFirst(2))) {
+    TalkCommand.run(Array(CommandLine.arguments.dropFirst(2)))
+}
 
 let args = parseArguments()
 // -C: work in another folder, as if sak were started there (run_shell
@@ -262,9 +290,21 @@ let checkOnly = args.checkOnly && Sandbox.works
 if args.checkOnly, !checkOnly {
     console.progress("--check-only: the sandbox can't be applied here (already inside a sandbox?); this run is read-only with no commands.", .yellow)
 }
+// --talk: join this folder's room before the agent is built (its prompt
+// names the others). One request spans the whole conversation, so the turn
+// limit is lifted unless --turns says otherwise.
+var talk: TalkMember?
+if args.talk {
+    do {
+        talk = try TalkMember.join(project: cwd, name: args.talkName, model: choice.model, role: args.talkRole,
+                                   limit: args.talkLimit, continued: args.continueLast)
+    } catch {
+        usageError("--talk: \(error)")
+    }
+}
 let options = SessionOptions(autoApprove: autoApprove, readOnly: args.readOnly, checkOnly: checkOnly,
-                             maxTurns: args.maxTurns, console: console, trustedProject: trust.trusted,
-                             noMCP: args.noMCP, tools: args.tools, effort: args.effort, context: args.context)
+                             maxTurns: args.talk && !args.turnsGiven ? unlimitedTurns : args.maxTurns, console: console, trustedProject: trust.trusted,
+                             noMCP: args.noMCP, tools: args.tools, effort: args.effort, context: args.context, talk: talk)
 let session: Session
 do {
     session = try await Session(settings: settings, cwd: cwd, choice: choice, options: options)
@@ -291,6 +331,7 @@ if args.continueLast {
 
 let interrupts = Interrupts()
 interrupts.install(console: console)
+if let talk { console.progress(talk.roomLine()) }
 
 // MARK: - One request (prompt, pipe, or --json)
 
@@ -303,6 +344,11 @@ if oneShot {
     if prompt.isEmpty { fail("nothing to do — give a prompt or pipe input in (see sak --help)") }
 
     let outcome = await session.run(prompt, streamTo: !args.json, interrupts: interrupts)
+    // A one-off run in a room that ends without its last message: its final
+    // answer (a verdict, a hand-off) goes to the others.
+    if let n = talk?.handOver(outcome.response) {
+        console.progress("talk: final answer delivered to the room as message \(n)")
+    }
     let code = outcome.exitCode
     if args.json {
         printJSON(outcome, code: code, session: session)
@@ -419,6 +465,7 @@ chat: while true {
     try? await SavedSessions.save(session.agent, name: SavedSessions.defaultName(for: cwd))
 }
 await commands.offerToStopJobs()
+talk?.leave()
 console.out(console.styled("bye — `sak -c` picks this chat up again", .dim))
 
 /// For tests: the parser over a given argument list (main.swift's top-level
