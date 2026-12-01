@@ -9,6 +9,10 @@ import LLMProviderKit
 struct SessionOptions {
     var autoApprove = false
     var readOnly = false
+    /// --check-only: read-only, plus run_shell in a sandbox that refuses any
+    /// write to the project (a reviewer that runs the tests). Set only when
+    /// the sandbox works here.
+    var checkOnly = false
     var maxTurns = 30
     var console = Console()
     /// Whether the project's own .sak/mcp.json may start its servers (Trust.swift).
@@ -363,6 +367,13 @@ final class Session {
         }
     }
 
+    /// --check-only's paragraph, in place of the read-only one: telling the
+    /// model both "no commands" and "you have run_shell" would contradict.
+    nonisolated static let checkOnlyNote = "CHECK-ONLY MODE: you can read files and search, and run_shell runs tests, "
+        + "builds and other checks. The operating system refuses any write to the project folder, so you cannot change "
+        + "files: report what must change instead. Build caches (.build, __pycache__ …) and the temporary folder can "
+        + "still be written. Background servers are not available. End with a verdict line: PASS or NEEDS CHANGES, and why."
+
     nonisolated static let refusalNote = "Not run: the user said no to this. Do not retry it and do not do the same thing "
         + "another way. Wait for the user's next message."
 
@@ -389,7 +400,7 @@ final class Session {
         delegate.stats = stats
         delegate.gate = gate
         delegate.jobs = jobs
-        let tools = Self.only(options.tools, from: makeTools(settings: settings, cwd: cwd, readOnly: options.readOnly, todo: todo)
+        let tools = Self.only(options.tools, from: makeTools(settings: settings, cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, todo: todo)
                               + [delegate] + mcp.tools)
 
         // The model's real window (ModelWindows), known before the agent is
@@ -402,7 +413,7 @@ final class Session {
             provider: provider,
             model: choice.model,
             reasoningEffort: options.effort,
-            systemPrompt: systemPrompt(cwd: cwd, readOnly: options.readOnly, context: context),
+            systemPrompt: systemPrompt(cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, context: context),
             // --tools none: just the model, one call per request.
             maxTurns: options.tools == [] ? 0 : options.maxTurns,
             contextWindow: window,
@@ -536,7 +547,8 @@ final class Session {
         (names ?? []).filter { !available.contains($0) }
     }
 
-    nonisolated static func makeTools(settings: Settings, cwd: URL, readOnly: Bool, todo: TodoList = TodoList()) -> [any AgentTool] {
+    nonisolated static func makeTools(settings: Settings, cwd: URL, readOnly: Bool, checkOnly: Bool = false,
+                                      todo: TodoList = TodoList()) -> [any AgentTool] {
         // File tools may only touch the folder sak was started in.
         let policy = FileToolPolicy(allowedRoots: [cwd])
         var tools: [any AgentTool] = [
@@ -553,6 +565,13 @@ final class Session {
                 EditFileTool(policy: policy),
                 ShellTool(defaultWorkingDirectory: cwd),
             ]
+        } else if checkOnly {
+            // A checker (rak's --check-only): tests and builds run, but the
+            // sandbox refuses any write to the project, so it can't "fix"
+            // what it reviews.
+            tools.append(LaneShellTool(inner: ShellTool(defaultWorkingDirectory: cwd),
+                                       profile: Sandbox.profile(locked: [Lanes.real(cwd)], open: []),
+                                       allowBackground: false))
         }
         if let key = settings["TAVILY_API_KEY"] {
             tools.append(TavilySearchTool(apiKey: key))
@@ -565,7 +584,7 @@ final class Session {
     /// on benchmark tasks: claims of checks never run, a missed detail of the
     /// request, a changed signature the grader called, a test that encoded the
     /// model's own misreading, and work past the point of done.
-    nonisolated static func systemPrompt(cwd: URL, readOnly: Bool, context: ProjectContext) -> String {
+    nonisolated static func systemPrompt(cwd: URL, readOnly: Bool, checkOnly: Bool = false, context: ProjectContext) -> String {
         var prompt = """
         You are sak, a coding agent working in a terminal on macOS, built on SwiftAgentKit.
         The project folder is \(cwd.path). Relative paths resolve there.
@@ -604,7 +623,9 @@ final class Session {
         in your summary as a possible next step instead.
         Finish with a short summary of what you did.
         """
-        if readOnly {
+        if readOnly, checkOnly {
+            prompt += "\n\n" + checkOnlyNote
+        } else if readOnly {
             prompt += "\n\nYou are in READ-ONLY mode: you can read files and search, but not edit files or run commands. Report what you find and what you would change."
         }
         if let notes = context.promptSection() {

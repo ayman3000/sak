@@ -976,3 +976,45 @@ struct WritingHelperTests {
         #expect(outside.isError && outside.result.contains("outside"))
     }
 }
+
+struct CheckOnlyTests {
+    @Test func checkOnlyIsReadOnlyWithCommands() {
+        let a = parseArgumentsForTest(["--check-only"])
+        #expect(a.readOnly && a.checkOnly)
+        let plain = parseArgumentsForTest(["-r"])
+        #expect(plain.readOnly && !plain.checkOnly)
+    }
+
+    @Test func aCheckerHasTheShellButNoEditTools() {
+        let cwd = URL(fileURLWithPath: "/tmp")
+        let names = Session.makeTools(settings: Settings(values: [:]), cwd: cwd, readOnly: true, checkOnly: true).map(\.name)
+        #expect(names.contains("run_shell"))
+        #expect(!names.contains("edit_file") && !names.contains("write_file"))
+        #expect(!Session.makeTools(settings: Settings(values: [:]), cwd: cwd, readOnly: true).map(\.name).contains("run_shell"))
+    }
+
+    @Test func theCheckOnlyPromptDoesNotAlsoForbidCommands() {
+        let ctx = ProjectContext(projectDirectory: URL(fileURLWithPath: "/tmp"), settings: Settings(values: ["SAK_NASEEM": "0"]))
+        let p = Session.systemPrompt(cwd: URL(fileURLWithPath: "/tmp"), readOnly: true, checkOnly: true, context: ctx)
+        #expect(p.contains("CHECK-ONLY MODE"))
+        #expect(!p.contains("READ-ONLY mode"))
+        #expect(Session.systemPrompt(cwd: URL(fileURLWithPath: "/tmp"), readOnly: true, context: ctx).contains("READ-ONLY mode"))
+    }
+
+    @Test func aCheckerRunsTestsButCannotWriteTheProject() async throws {
+        guard Sandbox.works else { return }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sak-check-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try "print('ok')\n".write(to: dir.appendingPathComponent("t.py"), atomically: true, encoding: .utf8)
+        let shell = Session.makeTools(settings: Settings(values: [:]), cwd: dir, readOnly: true, checkOnly: true)
+            .first { $0.name == "run_shell" }!
+        let run = try await shell.execute(parameters: ["command": "python3 t.py"])
+        #expect(run.result.hasPrefix("exit 0") && run.result.contains("ok"))
+        let edit = try await shell.execute(parameters: ["command": "echo x >> t.py"])
+        #expect(!edit.result.hasPrefix("exit 0"))
+        #expect(try String(contentsOf: dir.appendingPathComponent("t.py"), encoding: .utf8) == "print('ok')\n")
+        let server = try await shell.execute(parameters: ["command": "python3 -m http.server", "background": true])
+        #expect(server.isError)
+    }
+}

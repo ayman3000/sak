@@ -258,7 +258,9 @@ struct Commands {
             let first = tool.description.split(separator: ".").first.map(String.init) ?? tool.description
             console.out("  \(console.styled(tool.name, .cyan))\(gate)  \(console.styled(oneLine(first, max: 80), .dim))")
         }
-        if session.options.readOnly {
+        if session.options.checkOnly {
+            console.out(console.styled("  check-only mode: no edit tools; run_shell runs in a sandbox that can't write the project", .dim))
+        } else if session.options.readOnly {
             console.out(console.styled("  read-only mode: no edit or shell tools", .dim))
         }
         if session.settings["TAVILY_API_KEY"] == nil {
