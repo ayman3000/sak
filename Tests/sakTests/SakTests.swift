@@ -1296,3 +1296,59 @@ struct AllowedTests {
         #expect(!approvals.granted.holdsAnything)
     }
 }
+
+@Suite struct SkillsOffTests {
+    func named(_ name: String) -> AgentSkill { AgentSkill(name: name, description: "\(name) things.", instructions: "Do it.") }
+
+    func tempDir(_ tag: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sak-skills-\(tag)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func aSkillIsFoundByNameAnyCapitalsOrAsOneWord() {
+        let all = [named("Deploy"), named("Write a Skill")]
+        #expect(SkillsOff.find("deploy", in: all)?.name == "Deploy")
+        #expect(SkillsOff.find("/write-a-skill", in: all)?.name == "Write a Skill")
+        #expect(SkillsOff.find("nothing", in: all) == nil)
+        let (on, off) = SkillsOff.split(all + [named("sdd-yolo")], off: ["SDD-YOLO"])
+        #expect(on.map(\.name) == ["Deploy", "Write a Skill"] && off.map(\.name) == ["sdd-yolo"])
+    }
+
+    @Test func aSkillIsSwitchedOffAndOnAndTheChoiceIsKept() throws {
+        let file = try tempDir("change").appendingPathComponent("skills-off")
+        let all = [named("Deploy"), named("sdd-yolo")]
+        #expect(try SkillsOff.change("SDD-yolo", on: false, all: all, file: file).get().name == "sdd-yolo")
+        #expect(SkillsOff.read(file) == ["sdd-yolo"])
+        if case .failure(let why) = SkillsOff.change("sdd-yolo", on: false, all: all, file: file) {
+            #expect(why.description == "The skill \"sdd-yolo\" is off already.")
+        } else { Issue.record("switched off twice") }
+        if case .failure(let why) = SkillsOff.change("nope", on: true, all: all, file: file) {
+            #expect(why.description == "No skill named \"nope\". On: Deploy. Off: sdd-yolo.")
+        } else { Issue.record("an unknown name was accepted") }
+        #expect(try SkillsOff.change("sdd-yolo", on: true, all: all, file: file).get().name == "sdd-yolo")
+        #expect(SkillsOff.read(file).isEmpty)
+    }
+
+    @Test func anOffSkillIsHiddenFromTheAgentAtOnceAndInLaterChats() async throws {
+        let dir = try tempDir("store")
+        let store = SharedSkillStore(own: dir.appendingPathComponent("skills"), readOnly: nil,
+                                     offFile: dir.appendingPathComponent("skills-off"))
+        try await store.save(named("Deploy"))
+        try await store.save(named("Review"))
+        let registry = SkillRegistry()
+        await registry.registerAll(try await store.loadAll())
+        _ = await store.switchSkill("review", on: false, registry: registry)
+        #expect(await registry.skill(named: "Review") == nil, "use_skill can't load it now")
+        #expect(try await store.loadAll().map(\.name) == ["Deploy"], "a later chat doesn't list it")
+        #expect(try await store.loadEverything().count == 2, "its file is kept")
+        // Asked in words: the tool does the same, and back on it comes.
+        let ref = AgentRef()
+        let tool = SetSkillTool(store: store, ref: ref)
+        #expect(tool.requiresConfirmation)
+        let back = try await tool.execute(parameters: ["name": "Review", "on": true])
+        #expect(!back.isError && back.result.contains("is on again"))
+        #expect(try await store.loadAll().count == 2)
+        #expect(try await tool.execute(parameters: ["name": "Review"]).isError)
+    }
+}

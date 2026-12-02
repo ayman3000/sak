@@ -245,7 +245,7 @@ enum Welcome {
             ("context", ["artifact_read", "artifact_search", "artifact_list"]),
             ("shell", ["run_shell", "run_python"]),
             ("web", ["web_search", "fetch_url"]),
-            ("skills", ["use_skill", "learn_skill", "import_skill"]),
+            ("skills", ["use_skill", "learn_skill", "import_skill", "set_skill"]),
         ]
         var rest = Set(tools)
         var groups: [(label: String, names: [String])] = []

@@ -182,10 +182,13 @@ struct ProjectContext: Sendable {
 struct SharedSkillStore: AgentSkillStore {
     let own: FileAgentSkillStore
     let naseem: URL?
+    /// The names of the skills switched off (SkillsOff.swift).
+    let offFile: URL
 
-    init(own ownDirectory: URL, readOnly naseemDirectory: URL?) {
+    init(own ownDirectory: URL, readOnly naseemDirectory: URL?, offFile: URL = SkillsOff.file) {
         own = FileAgentSkillStore(directory: ownDirectory)
         naseem = naseemDirectory
+        self.offFile = offFile
     }
 
     func save(_ skill: AgentSkill) async throws { try await own.save(skill) }
@@ -198,7 +201,13 @@ struct SharedSkillStore: AgentSkillStore {
         try await own.delete(name: name)
     }
 
+    /// The skills that are on: the ones switched off stay on disk, out of the agent's sight.
     func loadAll() async throws -> [AgentSkill] {
+        SkillsOff.split(try await loadEverything(), off: SkillsOff.read(offFile)).on
+    }
+
+    /// Every skill, on or off.
+    func loadEverything() async throws -> [AgentSkill] {
         let mine = try await own.loadAll()
         // Read Naseem's folder without the store's init, which would create it.
         guard let naseem, FileManager.default.fileExists(atPath: naseem.path) else { return mine }

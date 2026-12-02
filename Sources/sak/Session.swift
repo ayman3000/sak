@@ -492,13 +492,18 @@ final class Session {
             compactAtFraction: Compactor.atFraction
         ))
 
+        let ref = AgentRef()
+        ref.agent = agent
         if let skills = context.skillStore {
             try await agent.setSkillStore(skills)
+            // Switching one off or on changes what later sessions see, so read-only leaves it out.
+            if !options.readOnly, !options.checkOnly, let shared = skills as? SharedSkillStore,
+               options.tools?.contains("set_skill") ?? true {
+                await agent.register(SetSkillTool(store: shared, ref: ref))
+            }
         }
 
         let console = options.console
-        let ref = AgentRef()
-        ref.agent = agent
         let watch = ToolWatch()
         var callbacks = AgentCallbacks()
         let serverOf = mcp.serverOf
