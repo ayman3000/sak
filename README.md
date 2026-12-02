@@ -176,6 +176,7 @@ Type `/` and a menu of commands opens under the prompt. It narrows as you type:
 | `/provider anthropic` | switch provider by name (see *Providers* below) |
 | `/providers` | which providers are ready, and which need a key |
 | `/tools` · `/mcp` · `/skills` · `/notes` | what the agent can use and knows |
+| `/skills off NAME` · `/skills on NAME` | switch a skill off without deleting it, or back on (or just say it: "turn off the trip-plan skill") |
 | `/effort` · `/effort high` | how hard a thinking model thinks: pick from a list, or name `none` … `max` (`default`: the model's own); the conversation is kept |
 | `/jobs` · `/jobs stop 1` · `/jobs stop all` | servers the agent started in the background: list them, stop one (and what it started) or all |
 | `/yes [on\|off]` | auto-approve edits and shell commands; `/yes off` also forgets every "always" answer |
@@ -345,6 +346,7 @@ If you use [Naseem](https://naseemformac.com), `sak` shares what it knows:
   ```
   ````
 - **Skills.** Naseem's skills are available in `sak` too. Skills `sak` learns go to `~/.config/sak/skills`; it never changes Naseem's.
+- **Switch a skill off.** One you don't want used but don't want to delete: `/skills off NAME` in a chat, `/skills on NAME` to bring it back, or say it in words (the agent's `set_skill` asks first). An off skill keeps its file; the agent can't load it from that moment, and later chats don't list it. `/skills` shows the ones that are off. Naseem's skills can be switched off too: only `sak` stops using them. The names are kept in `~/.config/sak/skills-off`. From rak.
 - **MCP servers.** The servers you enabled in Naseem work in `sak` too (see [MCP servers](#mcp-servers)).
 
 A typical day: plan a feature with Naseem, fix a failing test with `sak` in the terminal, then let Naseem pick up from the journal. Neither tool loses track of what the other did.

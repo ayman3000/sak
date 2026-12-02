@@ -17,7 +17,7 @@ struct Commands {
         ("/providers", "list providers and which ones have a key"),
         ("/tools", "list the tools the agent can use"),
         ("/mcp", "the MCP servers from mcp.json and their tools"),
-        ("/skills", "list the skills the agent can load"),
+        ("/skills [off|on NAME]", "list the skills; switch one off (kept, unused) or on"),
         ("/notes", "show the project notes sak loaded"),
         ("/effort [level]", "how hard a thinking model thinks: none to max (no level: pick)"),
         ("/jobs [stop N|all]", "servers started in the background; stop one or all"),
@@ -52,7 +52,7 @@ struct Commands {
         case "providers": listProviders()
         case "tools": listTools()
         case "mcp": showMCP()
-        case "skills": await listSkills()
+        case "skills": await skills(args)
         case "notes": showNotes()
         case "effort": await effort(args)
         case "jobs": await jobs(args)
@@ -275,14 +275,48 @@ struct Commands {
         }
     }
 
+    private func skills(_ args: String) async {
+        let words = args.split(separator: " ", maxSplits: 1).map(String.init)
+        let verb = words.first?.lowercased() ?? ""
+        let name = words.count > 1 ? words[1].trimmingCharacters(in: .whitespaces) : ""
+        switch verb {
+        case "off", "disable", "on", "enable":
+            guard !name.isEmpty else { return console.out(console.styled("usage: /skills off NAME, /skills on NAME", .dim)) }
+            await setSkill(name, on: verb == "on" || verb == "enable")
+        default:
+            await listSkills()
+        }
+    }
+
     private func listSkills() async {
-        guard let store = session.context.skillStore,
-              let skills = try? await store.loadAll(), !skills.isEmpty else {
+        guard let store = session.context.skillStore as? SharedSkillStore,
+              let all = try? await store.loadEverything(), !all.isEmpty else {
             console.out(console.styled("No skills found.", .dim))
             return
         }
-        for skill in skills {
+        let (on, off) = SkillsOff.split(all, off: SkillsOff.read(store.offFile))
+        for skill in on {
             console.out("  \(console.styled(skill.name, .cyan))  \(console.styled(oneLine(skill.description, max: 90), .dim))")
+        }
+        for skill in off {
+            console.out(console.styled("  \(skill.name)  (off) \(oneLine(skill.description, max: 84))", .dim))
+        }
+        console.out(console.styled(off.isEmpty
+            ? "/skills off NAME switches one off: its file is kept, and the agent no longer sees it."
+            : "/skills on NAME switches one back on; /skills off NAME switches one off.", .dim))
+    }
+
+    private func setSkill(_ name: String, on turnOn: Bool) async {
+        guard let store = session.context.skillStore as? SharedSkillStore else {
+            return console.out(console.styled("No skills in this session.", .dim))
+        }
+        switch await store.switchSkill(name, on: turnOn, registry: session.agent.skillRegistry) {
+        case .success(let skill) where turnOn:
+            console.out(console.styled("\(skill.name) is on: the agent can use it again.", .dim))
+        case .success(let skill):
+            console.out(console.styled("\(skill.name) is off: the agent no longer sees or uses it. Its file is kept; /skills on \(skill.name) brings it back.", .dim))
+        case .failure(let why):
+            console.out(console.styled(why.description, .yellow))
         }
     }
 
