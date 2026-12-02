@@ -1152,6 +1152,56 @@ struct TalkTests {
         #expect(try await send.execute(parameters: ["text": "again"]).isError)
     }
 
+    @Test func builderAndReviewerBringAJobAndAnyOtherRoleIsALabel() {
+        #expect(Talk.job("builder") == Talk.builder && Talk.builder.first == nil)
+        #expect(Talk.job("Reviewer: be strict about tests") == Talk.reviewer)
+        #expect(Talk.job("checker") == Talk.reviewer)
+        #expect(Talk.reviewer.first == "Wait for the builder's message, then review what it built.")
+        #expect(Talk.job("docs writer") == nil && Talk.job("") == nil && Talk.job("rebuilder") == nil)
+        let reviewer = Talk.promptBlock(me: "B", role: "reviewer", others: [], limit: 0)
+        #expect(reviewer.contains("The others see you as: reviewer. Your role is reviewer.") && reviewer.contains("NEEDS CHANGES"))
+        let label = Talk.promptBlock(me: "C", role: "docs writer", others: [], limit: 0)
+        #expect(label.contains("The others see you as: docs writer. Act on that.") && !label.contains("Your role is"))
+        let none = Talk.promptBlock(me: "D", others: [], limit: 0)
+        #expect(!none.contains("see you as") && none.contains("Others may join at any time"))
+    }
+
+    @Test func aBuilderThatWorkedAndSentNothingIsAskedOnceToSendItForReview() async throws {
+        let project = try tempProject("review-check")
+        let a = try TalkMember.join(project: project, name: "A", model: "sonnet", role: "builder", limit: 40, continued: false)
+        let r = try TalkMember.join(project: project, name: "R", model: "haiku", role: "reviewer", limit: 40, continued: false)
+        #expect(ReviewCheck(r) == nil, "only a builder is checked")
+        r.leave()
+        let check = try #require(ReviewCheck(a))
+        #expect(check.note(acted: false) == nil, "nothing changed or run, nothing to review")
+        // Alone: still asked to send, for a reviewer who joins later.
+        let alone = try #require(check.note(acted: true))
+        #expect(alone.hasPrefix("[talk]") && alone.contains("Nobody has joined"))
+        #expect(check.note(acted: true) == nil, "once per request")
+        // The reviewer started a moment later: named in the note.
+        let b = try TalkMember.join(project: project, name: "B", model: "haiku", role: "reviewer", limit: 40, continued: false)
+        #expect(check.note(acted: true)?.contains("In the room now: B (haiku, reviewer)") == true)
+        // It sends: nothing to ask, and the next silent request is asked again.
+        let send = SendMessageTool(member: a)
+        #expect(!(try await send.execute(parameters: ["text": "Built median in calc.py.", "to": "B"]).isError))
+        #expect(check.note(acted: true) == nil, "it sent its work")
+        #expect(check.note(acted: true) != nil)
+        // Every send names who is there, and it may not leave before the PASS.
+        let sent = try await send.execute(parameters: ["text": "Also added a test.", "to": "B"])
+        #expect(sent.result.contains("In the room: B (haiku, reviewer)."))
+        let early = try await send.execute(parameters: ["text": "Done.", "last": true])
+        #expect(early.isError && early.result.contains("has not answered PASS yet"))
+        // NEEDS CHANGES keeps it in; a PASS lets it go.
+        _ = try await SendMessageTool(member: b).execute(parameters: ["text": "NEEDS CHANGES: calc.py:3 empty list", "to": "A"])
+        _ = await WaitMessageTool(member: a).wait(patience: 2, every: 0.01)
+        #expect(try await send.execute(parameters: ["text": "Done.", "last": true]).isError)
+        _ = try await SendMessageTool(member: b).execute(parameters: ["text": "**PASS** all good", "to": "A"])
+        _ = await WaitMessageTool(member: a).wait(patience: 2, every: 0.01)
+        #expect(!(try await send.execute(parameters: ["text": "Thanks, done.", "last": true]).isError), "after the PASS it may leave")
+        #expect(check.note(acted: true) == nil, "it has left the room")
+        b.leave()
+    }
+
     @Test func theLimitStopsSending() async throws {
         let a = try TalkMember.join(project: try tempProject("limit"), name: "A", model: "", role: "", limit: 1, continued: false)
         let send = SendMessageTool(member: a)

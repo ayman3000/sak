@@ -132,9 +132,14 @@ enum Talk {
     }
 
     /// What the model is told about the room, once, at the start.
-    static func promptBlock(me: String, others: [Present], limit: Int) -> String {
-        let who = others.isEmpty ? "Nobody else is in the room yet" : "In the room now: \(others.map(\.label).joined(separator: ", "))"
+    static func promptBlock(me: String, role: String = "", others: [Present], limit: Int) -> String {
+        let who = others.isEmpty
+            ? "Nobody else is in the room yet. Others may join at any time and read every message sent before they came, so "
+                + "send what you would send them anyway"
+            : "In the room now: \(others.map(\.label).joined(separator: ", "))"
         let cap = limit == 0 ? "" : " You may send \(limit) messages in all, so make each one count."
+        // The agent is told its own role too, and a role sak knows brings its job.
+        let mine = role.isEmpty ? "" : "\n- The others see you as: \(role). " + (job(role)?.job ?? "Act on that.")
         return """
         \n\n# Other agents
         You are \(me), one of several agents working in this project folder, each in its own session. You talk to \
@@ -144,8 +149,56 @@ enum Talk {
         - After you send a message that needs an answer, call \(wait). It returns the new messages, or tells you that \
         everyone else has left, or that nothing arrived in time; waiting again is fine.
         - Never read or change files under .sak/talk: the two tools are the only way in.
-        - When your part is done, send a final message with last set to true, then report to the user.\(cap)
+        - When your part is done, send a final message with last set to true, then report to the user.\(cap)\(mine)
         """
+    }
+
+    // MARK: Roles with a job (from rak alpha.50)
+
+    /// A role sak knows: the job the agent is given, and the first request a
+    /// chat starts with (typed in, for Enter) when there is one.
+    struct Job: Equatable {
+        let job: String
+        let first: String?
+    }
+
+    static let builder = Job(
+        job: "Your role is builder. Do the work the user asks for. When it works, send the other agents what you built and "
+            + "which files to look at (to all, even if nobody has joined yet: a reviewer who joins later reads it), then wait "
+            + "for the review. Fix what it finds and send again, until the reviewer answers PASS. Then send your last "
+            + "message, with last set to true, and report to the user.",
+        first: nil)
+
+    static let reviewer = Job(
+        job: "Your role is reviewer. Wait for a message saying what was built. Read the changed code, run the tests and the "
+            + "build, and try cases the tests miss. Never edit project files: report, and let the builder fix. Answer the "
+            + "builder with PASS as the first word when the work is right, or NEEDS CHANGES followed by the problems, most "
+            + "serious first, each with file and line. Never answer PASS for anything you did not check. After a PASS, set "
+            + "last to true.",
+        first: "Wait for the builder's message, then review what it built.")
+
+    /// The job for a role sak knows (builder, reviewer, or checker for a
+    /// reviewer), from its first word: "reviewer: edits nothing" is a
+    /// reviewer too. Any other role is only a label.
+    static func job(_ role: String) -> Job? {
+        let first = role.split { !($0.isLetter || $0.isNumber) }.first.map { $0.lowercased() }
+        switch first {
+        case "builder": return builder
+        case "reviewer", "checker": return reviewer
+        default: return nil
+        }
+    }
+
+    /// The note that sends a builder back once when it worked on the project
+    /// but sent nothing for review. `others` is the room now: it may have
+    /// filled since the start (a reviewer started a second later).
+    static func reviewNote(others: [Present]) -> String {
+        let room = others.isEmpty
+            ? "Nobody has joined the room yet, but a reviewer who joins later reads every message. Send it to all, then call "
+                + "\(wait); if nobody has joined when the wait ends, say so to the user."
+            : "In the room now: \(others.map(\.label).joined(separator: ", ")). Send them what you built, then call \(wait) for the review."
+        return "[talk] You are the builder and you worked on the project, but you have sent nothing to the room, so nobody has "
+            + "reviewed it. \(room) Say what you built and which files to look at."
     }
 
     static func now() -> Int { Int(Date().timeIntervalSince1970) }
@@ -343,6 +396,8 @@ final class TalkMember: @unchecked Sendable {
     var known: [String] = []
     /// This agent sent its last message.
     var done = false
+    /// The latest message from another agent was a PASS verdict.
+    var approved = false
 
     private init(room: Room, me: Talk.Present, limit: Int) {
         self.room = room
@@ -435,6 +490,39 @@ final class TalkMember: @unchecked Sendable {
     }
 }
 
+/// Asked when a builder gives its final answer: a request that changed
+/// files or ran commands but sent nothing to the room is sent back once to
+/// send it for review. The room may have filled since the start, so the
+/// agent must not decide alone that there is nobody to review.
+final class ReviewCheck: @unchecked Sendable {
+    let member: TalkMember
+    private let lock = NSLock()
+    /// Messages sent when the check last ran: about the start of this request.
+    private var seen: Int
+    private var asked = false
+
+    /// nil for a session whose role is not builder: nothing to check.
+    init?(_ member: TalkMember) {
+        guard Talk.job(member.me.role) == Talk.builder else { return nil }
+        self.member = member
+        seen = member.withState { $0.sent }
+    }
+
+    /// `acted`: this request changed a file or ran a command. A note at most
+    /// once per request.
+    func note(acted: Bool) -> String? {
+        let sent = member.withState { $0.sent }
+        let ask = lock.withLock { () -> Bool in
+            let silent = sent == seen
+            seen = sent
+            if asked || !silent || !acted || member.hasLeft { asked = false; return false }
+            asked = true
+            return true
+        }
+        return ask ? Talk.reviewNote(others: member.others()) : nil
+    }
+}
+
 struct TalkError: Error, CustomStringConvertible {
     let description: String
     init(_ text: String) { description = text }
@@ -475,6 +563,13 @@ struct SendMessageTool: AgentTool {
         }
         let others = member.others()
         let room = others.isEmpty ? "nobody else is in the room" : "in the room: \(others.map(\.label).joined(separator: ", "))"
+        // A builder leaves only after the review: its last message before a
+        // reviewer in the room has answered PASS would never read the verdict.
+        let reviewers = others.filter { Talk.job($0.role) == Talk.reviewer }.map(\.label)
+        if last, Talk.job(member.me.role) == Talk.builder, !reviewers.isEmpty, !member.withState({ $0.approved }) {
+            return fail("Not sent: \(reviewers.joined(separator: ", ")) is in the room and has not answered PASS yet. Send without "
+                + "last, then call \(Talk.wait) for the review; send your last message after the PASS.")
+        }
         var unread = ""
         let to: String
         if Talk.same(asked, Talk.everyone) || Talk.same(asked, "everyone") {
@@ -500,7 +595,12 @@ struct SendMessageTool: AgentTool {
         }
         let count = member.withState { m -> Int in m.sent += 1; if last { m.done = true }; return m.sent }
         var said = "Delivered as message \(n) to \(to == Talk.everyone ? "everyone" : to).\(unread)"
-        if others.isEmpty, unread.isEmpty { said += " Nobody else is in the room yet: whoever joins will read it." }
+        if others.isEmpty, unread.isEmpty {
+            said += " Nobody else is in the room yet: whoever joins will read it."
+        } else if !others.isEmpty {
+            // Said every time: the room the agent was told about at the start may have changed.
+            said += " In the room: \(others.map(\.label).joined(separator: ", "))."
+        }
         if last {
             member.leave()
             said += " That was your last message and you have left the room. Report to the user now."
@@ -546,6 +646,7 @@ struct WaitMessageTool: AgentTool {
                 if upto != m.mark { m.mark = upto; m.room.setMark(me, upto) }
                 if !others.isEmpty || new.contains(where: { !Talk.same($0.from, me) && $0.from != Talk.human }) { m.seenOthers = true }
                 let mine = new.filter { Talk.forMe($0, me) }
+                if let latest = mine.last(where: { !Talk.same($0.from, me) && $0.from != Talk.human }) { m.approved = Talk.isPass(latest.text) }
                 let waited = Date().timeIntervalSince(started)
                 let note: String?
                 if !mine.isEmpty {
@@ -576,11 +677,15 @@ enum TalkCommand {
 
     Start one sak session per agent, in the same folder, each in its own terminal:
 
-      sak --talk --name A -m MODEL
-      sak --talk --name B -m OTHER-MODEL --role "reviewer: tests the code, edits nothing"
+      sak --talk --name A -m MODEL --role builder
+      sak --talk --name B -m OTHER-MODEL --role reviewer --check-only
 
     Each agent gets two tools, send_message and wait_message, and is told who else
-    is in the room. Give each its own request as usual. A message from another
+    is in the room. Give each its own request as usual. Two roles come with a job:
+    a builder builds, sends its work and fixes what comes back until PASS; a
+    reviewer waits, runs the tests and answers PASS or NEEDS CHANGES, editing
+    nothing (its chat starts with that request ready: press Enter). Any other
+    --role is a label the others see. A message from another
     agent is never taken as yours: each agent still asks you before it edits or
     runs anything.
 

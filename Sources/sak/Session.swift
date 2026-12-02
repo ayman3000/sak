@@ -228,6 +228,9 @@ final class Session {
     let jobs = Jobs()
     /// The `## Gate` command from naseem/rules.md, when there is one.
     let gate: Gate?
+    /// A builder in talk mode that worked but sent nothing for review is
+    /// sent back once to send it (Talk.swift).
+    let reviewCheck: ReviewCheck?
     /// Where finished tool output is set aside (the ContextManager's store),
     /// per folder, so a chat continued with -c can still read it back.
     let artifacts: any ArtifactStore
@@ -246,6 +249,7 @@ final class Session {
         self.options = options
         self.context = ProjectContext(projectDirectory: cwd, settings: settings)
         self.gate = options.readOnly ? nil : Gate.load(projectDirectory: cwd)
+        self.reviewCheck = options.talk.flatMap(ReviewCheck.init)
         self.artifacts = Compactor.artifactStore(for: cwd)
         self.mcp = options.noMCP ? MCPServers.Connected() : await MCPServers.connect(projectDirectory: cwd, readOnly: options.readOnly, withNaseem: settings["SAK_NASEEM"] != "0",
                                             trustedProject: options.trustedProject)
@@ -312,6 +316,7 @@ final class Session {
         let stats = self.stats
         let todo = self.todo
         let gate = self.gate
+        let reviewCheck = self.reviewCheck
         let console = self.console
         // Markdown becomes bold/code/bullets on a terminal; raw everywhere else.
         let renderer = Console.stdoutColor && stream ? SharedRenderer() : nil
@@ -350,6 +355,12 @@ final class Session {
                         // Edited, and the project's gate hasn't run since (Gate.swift).
                         if !stats.streamEndedWithNewline { emit("\n") }
                         console.progress("  (the project's gate hasn't run since the last edit — asking the model to run it)", .dim)
+                        response += "\n\n"
+                        next = note
+                    } else if stats.deniedTools.isEmpty,
+                              let note = reviewCheck?.note(acted: ProjectContext.journalKind(toolsRun: stats.toolsThisRequest) != nil) {
+                        if !stats.streamEndedWithNewline { emit("\n") }
+                        console.progress("  (nothing was sent for review — asking the builder to send it)", .dim)
                         response += "\n\n"
                         next = note
                     }
@@ -458,7 +469,7 @@ final class Session {
             model: choice.model,
             reasoningEffort: options.effort,
             systemPrompt: systemPrompt(cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, context: context)
-                + (options.talk.map { Talk.promptBlock(me: $0.me.name, others: $0.others(), limit: $0.limit) } ?? ""),
+                + (options.talk.map { Talk.promptBlock(me: $0.me.name, role: $0.me.role, others: $0.others(), limit: $0.limit) } ?? ""),
             // --tools none: just the model, one call per request.
             maxTurns: options.tools == [] ? 0 : options.maxTurns,
             contextWindow: window,

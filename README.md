@@ -306,19 +306,21 @@ A tool the server marks read-only runs like `read_file`; any other asks first, l
 Several sak sessions in one project folder, each on the model you choose, sending each other messages: one writes the code and another reviews it, or each builds a half. Open one terminal per agent, in the same folder:
 
 ```bash
-sak --talk --name Fixer -m kimi-k2.6:cloud
+sak --talk --name A -m kimi-k2.6:cloud --role builder
 ```
 
 ```bash
-sak --check-only --name Checker -m glm-5.2:cloud --role "reviewer: runs the tests, edits nothing"
+sak --talk --name B -m glm-5.2:cloud --role reviewer --check-only
 ```
 
-Then give each its own request, as in any chat: "Fix the failing test, send Checker what you changed, wait for its review and fix what it finds" and "Wait for Fixer's message, run the tests, and send PASS or NEEDS CHANGES as your last message". Two different models catch more of each other's mistakes than two copies of one, and `--check-only` makes the reviewer one that can't edit.
+Then give the builder your task ("A test fails in backend/. Fix it."), and press Enter in the reviewer's chat: it starts with its request already typed. Two different models catch more of each other's mistakes than two copies of one, and `--check-only` makes the reviewer one that can't edit.
+
+- **Two roles come with a job.** A `builder` does the work, sends the others what it built and which files to look at (even if nobody has joined yet: a reviewer who joins later reads it), waits for the review, and fixes what comes back until PASS. A `reviewer` (or `checker`) waits, reads the change, runs the tests and answers **PASS** or **NEEDS CHANGES** with the problems, file and line, never editing. A builder that changed files but sent nothing is sent back once to send it, and its last message is refused while a reviewer in the room hasn't said PASS. The role's first word counts (`--role "reviewer: be strict about tests"` is a reviewer), and any other role is a label the others see and the agent is told.
 
 - **Two tools.** `send_message` (`text`, `to` a name or `all`, `last` on the final one) and `wait_message` (`minutes`, default 10, at most 60). A wait returns as soon as there is something unread, everyone else has left, or the time is up, and always says who is in the room.
 - **A message is another model's words, not yours.** Each is handed over labelled that way, and every agent still asks you before it edits or runs anything: nothing in a message approves a tool.
-- **Watch and join in** from any terminal in the folder: `sak talk log` (the conversation, then each new message), `sak talk who`, `sak talk say "TEXT"` (or `--to Fixer`), `sak talk clear`. `/talk` in a chat shows who is there.
-- **Options:** `--talk`, `--name NAME` (up to 20 letters, digits, `-`, `_`; a name in the room is refused), `--role TEXT`, `--talk-limit N` (messages this agent may send, default 40). Each of them turns talk mode on.
+- **Watch and join in** from any terminal in the folder: `sak talk log` (the conversation, then each new message), `sak talk who`, `sak talk say "TEXT"` (or `--to A`), `sak talk clear`. `/talk` in a chat shows who is there.
+- **Options:** `--talk`, `--name NAME` (up to 20 letters, digits, `-`, `_`; a name in the room is refused), `--role TEXT` (`builder` or `reviewer` gives the job above), `--talk-limit N` (messages this agent may send, default 40). Each of them turns talk mode on.
 - **How it works:** the room is `.sak/talk` in the project (git-ignored): one file per message, numbered by sak so two agents can't take one number, a heartbeat file per agent (one silent for 20 seconds has gone), and `talk.md`, the conversation as text. The file tools can't reach it. A session that finds the room empty starts a new conversation and archives the old one; `sak -c --talk` goes on with it. In a room the turn limit is lifted (one request spans the conversation) and Naseem's journal isn't written, since several agents would each rewrite it. A one-off run that ends without its last message sends its final answer as that message.
 - **Agents share the folder:** nothing stops two of them editing the same file. Give each its own part, or let only one edit. From rak.
 
