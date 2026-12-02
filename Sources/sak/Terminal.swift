@@ -106,12 +106,13 @@ enum LineEditor {
 
     nonisolated(unsafe) private static var reading = false
 
-    /// nil on Ctrl-D.
-    static func readLine(prompt text: String) -> String? {
+    /// nil on Ctrl-D. `ready`: text already typed in, for Enter to send.
+    static func readLine(prompt text: String, ready: String? = nil) -> String? {
         free(prompt)
         prompt = strdup(text)
         SlashMenu.beginLine()
         reading = true
+        if let ready, !ready.isEmpty { el_push(editor, ready) }
         defer { reading = false; SlashMenu.endLine() }
         var count: Int32 = 0
         guard let raw = el_gets(editor, &count), count > 0 else { return nil }

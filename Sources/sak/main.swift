@@ -83,7 +83,9 @@ func usage() -> String {
       --talk                join this folder's room: agents in one folder message each other
                             (send_message, wait_message; see `sak talk --help`)
       --name NAME           this agent's name in the room (implies --talk)
-      --role TEXT           one line the other agents see next to the name
+      --role TEXT           one line the other agents see next to the name; builder
+                            or reviewer also gives the agent that job (a reviewer's
+                            chat starts with its request ready)
       --talk-limit N        messages this agent may send (default 40; 0: no limit)
       -c, --continue        continue this folder's last chat
       -C, --cwd DIR         the project folder (default: where sak was started)
@@ -433,10 +435,13 @@ SlashMenu.install(commands: slashCommands)
 LineEditor.start()
 let commands = Commands(session: session)
 
+// A reviewer's first request is ready in its chat: Enter sends it.
+var ready = talk.flatMap { Talk.job($0.me.role)?.first }
 chat: while true {
     console.out("")
     console.out(await statusRule())
-    guard var line = LineEditor.readLine(prompt: "❯ ") else { break }
+    guard var line = LineEditor.readLine(prompt: "❯ ", ready: ready) else { break }
+    ready = nil
     // A trailing backslash continues the request on the next line.
     while line.hasSuffix("\\") {
         line.removeLast()
