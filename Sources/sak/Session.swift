@@ -404,7 +404,7 @@ final class Session {
             let scope = server.map { "  [s] all \($0) tools" } ?? ""
             let question = (newLineFirst ? "\n" : "")
                 + "? allow \(what)\n  [y]es  [n]o  [a]lways for \(tool)\(scope)  [A] everything this session › "
-            FileHandle.standardError.write(Data((Console.stderrColor ? Style.yellow.apply(question) : question).utf8))
+            FileHandle.standardError.write(Data((Console.stderrColor ? ChangePreview.painted(question, tool: tool) : question).utf8))
             let answer = ApprovalAnswer(Swift.readLine() ?? "", hasServer: server != nil)
             switch answer {
             case .alwaysTool: approvals.allow(tool: tool)
@@ -533,7 +533,7 @@ final class Session {
                 console.progress("  \(call.name) needs approval and there's no terminal to ask — stopping", .yellow)
                 return refuse("Not run: this needs the user's approval and nobody is here to give it. Do not try another way.")
             }
-            let answer = Self.ask(describe(call), tool: call.name, server: server, approvals: approvals,
+            let answer = Self.ask(ChangePreview.question(call), tool: call.name, server: server, approvals: approvals,
                                   newLineFirst: !stats.streamEndedWithNewline)
             stats.streamed("\n")   // the answer ended the line
             switch answer {

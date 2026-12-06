@@ -1352,3 +1352,40 @@ struct AllowedTests {
         #expect(try await tool.execute(parameters: ["name": "Review"]).isError)
     }
 }
+
+@Suite struct ChangePreviewTests {
+    @Test func anEditShowsTheLinesItRemovesAndAddsWithALittleContext() {
+        let old = "def average(numbers):\n    \"\"\"Mean.\"\"\"\n    return sum(numbers) / len(numbers)\n"
+        let new = "def average(numbers):\n    \"\"\"Mean.\"\"\"\n    if not numbers:\n        return 0\n    return sum(numbers) / len(numbers)\n"
+        #expect(ChangePreview.editLines(old: old, new: new) == [
+            "      def average(numbers):",
+            "          \"\"\"Mean.\"\"\"",
+            "    +     if not numbers:",
+            "    +         return 0",
+            "          return sum(numbers) / len(numbers)",
+        ])
+        #expect(ChangePreview.editLines(old: "a\nb\nc", new: "a\nB\nc") == ["      a", "    - b", "    + B", "      c"])
+        #expect(ChangePreview.editLines(old: "x\nx", new: "x") == ["      x", "    - x"])
+    }
+
+    @Test func aPatchOrANewFileIsShownLineByLineAndCutWhenLong() {
+        let patch = "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
+        #expect(ChangePreview.lines(tool: "apply_patch", ["path": "calc.py", "patch": patch])
+                == ["    @@ -1,2 +1,2 @@", "      def f():", "    -     return 1", "    +     return 2"])
+        let long = (0..<100).map { "line \($0)\n" }.joined()
+        let lines = ChangePreview.lines(tool: "write_file", ["path": "a.txt", "content": long])
+        #expect(lines.count == 41 && lines[0] == "    + line 0" && lines[40] == "    … 60 more lines")
+        // The model's text never reaches the terminal as an escape sequence.
+        #expect(ChangePreview.lines(tool: "write_file", ["content": "ok\u{1b}[2Jgone"]) == ["    + ok\\u{1b}[2Jgone"])
+        #expect(ChangePreview.lines(tool: "read_file", ["path": "a.txt"]).isEmpty)
+    }
+
+    @Test func theQuestionPaintsRemovedLinesRedAndAddedGreen() {
+        let painted = ChangePreview.painted("edit_file calc.py:\n    - x = 1\n    + x = 2\n  [y]es", tool: "edit_file")
+        let rows = painted.split(separator: "\n").map(String.init)
+        #expect(rows[1] == Style.red.apply("    - x = 1") && rows[2] == Style.green.apply("    + x = 2"))
+        #expect(rows[3] == Style.yellow.apply("  [y]es"))
+        // A shell command that happens to start that way stays yellow.
+        #expect(!ChangePreview.painted("run_shell\n    - x", tool: "run_shell").contains(Style.red.rawValue + "m"))
+    }
+}

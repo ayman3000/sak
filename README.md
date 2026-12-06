@@ -52,7 +52,9 @@ A real session, as recorded (kimi-k2.6:cloud through Ollama; the folder's path s
 → read_file path=Tests/CoreTests/DateParserTests.swift
   ✓ import XCTest ⏎ @testable import Core ⏎  ⏎ final class DateParserTests: XCTestCase { ⏎     func test…
 The bug is in DateParser.swift: the format string uses hh (12-hour clock) but the timestamp uses 14:30, which requires HH (24-hour clock).
-? allow edit_file new_text=        formatter.dateFormat = "yyyy-MM-dd HH:mm" old_text=        formatter.dateFormat = "yyyy-MM-dd hh:mm" path=Sources/Core/DateParser.swift
+? allow edit_file Sources/Core/DateParser.swift  (1 → 1 lines):
+    -         formatter.dateFormat = "yyyy-MM-dd hh:mm"
+    +         formatter.dateFormat = "yyyy-MM-dd HH:mm"
   [y]es  [n]o  [a]lways for edit_file  [A] everything this session › y
 → edit_file Sources/Core/DateParser.swift  (1 → 1 lines)
   ✓ Replaced 1 occurrence in Sources/Core/DateParser.swift.
@@ -74,7 +76,7 @@ Fixed. The DateParser used hh:mm (12-hour clock), so 14:30 couldn't be parsed. C
 - **Long chats**: long work keeps its context the way Naseem's does (SwiftAgentKit's ContextManager): finished tool output is set aside, readable again by id (`artifact_read`), and when a chat nears the model's window its older part becomes one summary, with the task list kept word for word.
 - **Agents that talk to each other**: `sak --talk --name A` and `--name B` in two terminals, on different models: they message each other with `send_message` and `wait_message`, and you watch with `sak talk log` (see [below](#agents-that-talk-to-each-other)).
 - **Servers in the background**: the agent can start a dev server and keep working; `/jobs` lists and stops them, and a chat that ends with some still running asks first.
-- **Asks before anything that changes something** — an edit, a shell command, an MCP tool that acts. Reads never ask. One keystroke approves a tool, a whole MCP server, or everything for the session.
+- **Asks before anything that changes something** — an edit, a shell command, an MCP tool that acts. Reads never ask. An edit shows the lines it removes (red) and adds (green) before you say yes. One keystroke approves a tool, a whole MCP server, or everything for the session.
 - **Folder trust**: a cloned repository's own `.sak/mcp.json` (MCP servers are programs sak starts) and sak settings in its `.env` (`SAK_AUTO=1`, `OLLAMA_HOST`, keys) wait until you say you trust that folder — asked once, in a terminal, and remembered in `~/.config/sak/trusted`. Without a terminal they're left out, and sak says so; `--trust` uses them for one run.
 - **Works with your MCP servers**: a browser (chrome-devtools), a database, a docs server — from `mcp.json` or, if you use Naseem, the servers you already set up there.
 - **Any model you have**: fifteen providers, the same as rak's — Ollama (local or cloud), Anthropic, OpenAI, Gemini, OpenRouter, Hugging Face, Groq, DeepSeek, Mistral, Z.ai (and its GLM Coding Plan), and LM Studio, llama.cpp or vLLM on your Mac; switch mid-conversation and keep the context.
@@ -329,6 +331,7 @@ Then give the builder your task ("A test fails in backend/. Fix it."), and press
 
 - File tools only reach the folder you started `sak` in (paths are resolved, symlinks included, before the check).
 - Shell commands can reach anything your user can — that is why each one asks first, unless you pass `-y` or turn on `/yes`. Edits and MCP tools that change things ask too. At the prompt: `y` once, `a` always for that tool, `s` for every tool of that MCP server, `A` for everything, all for this chat. They're saved with the chat (in `~/.config/sak/allowed`, readable by you only), so `sak -c` and `/resume` don't ask for the same things again: sak says in one line what is still allowed. They last 24 hours from the first one you gave; after that a continued chat says so and asks again. `SAK_ALLOW_HOURS=72` sets another length, `0` makes a continued chat always ask, and `/yes off` forgets them at once. A new chat always starts by asking. From rak.
+- **See before you say yes.** `edit_file`, `write_file` and `apply_patch` show the lines they remove (red, `-`) and add (green, `+`) before asking, with two unchanged lines around them, cut at 40 lines; a writing helper's edits too. Control characters in the model's text are shown escaped, never sent to your terminal. From rak.
 - `--read-only` has no edit or shell tools at all; `--check-only` adds a shell that can't write the project.
 
 ## Works with Naseem
