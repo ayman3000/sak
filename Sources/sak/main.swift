@@ -214,6 +214,11 @@ func resolveChoice(_ args: Arguments, settings: Settings, saved: ModelChoice? = 
 
 // MARK: - Start
 
+// `sak __mic LANGUAGE`: /mic's helper, started as its own app (Mic.swift).
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == Mic.helperCommand {
+    await Mic.helperMain(language: CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "")
+}
+
 // `sak talk log|who|say|clear`: the person's side of a room (Talk.swift).
 if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "talk",
    TalkCommand.isCommand(Array(CommandLine.arguments.dropFirst(2))) {
@@ -454,7 +459,11 @@ chat: while true {
     console.restyleInput(input, lines: input.split(separator: "\n").count)
 
     if input.hasPrefix("/") {
-        if await commands.handle(input) == .exit { break chat }
+        switch await commands.handle(input) {
+        case .exit: break chat
+        case .ready(let text): ready = text
+        case .handled: break
+        }
         continue
     }
 

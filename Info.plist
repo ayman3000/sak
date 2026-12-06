@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.ayman3000.sak</string>
+	<key>CFBundleName</key>
+	<string>sak</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>sak listens when you type /mic, to turn what you say into a request you can read before sending.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>sak turns what you say after /mic into text in the prompt; nothing runs until you send it.</string>
+</dict>
+</plist>
