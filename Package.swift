@@ -27,6 +27,12 @@ let package = Package(
                 .product(name: "LLMProviderKitOpenAI", package: "LLMProviderKit"),
                 .product(name: "LLMProviderKitGemini", package: "LLMProviderKit"),
                 .product(name: "LLMProviderKitOpenRouter", package: "LLMProviderKit"),
+            ],
+            // macOS lets a program ask for the microphone and speech
+            // recognition (/mic) only when it says why: an Info.plist
+            // linked into the binary.
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", "Info.plist"]),
             ]
         ),
         .testTarget(name: "sakTests", dependencies: ["sak"]),

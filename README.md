@@ -178,6 +178,7 @@ Type `/` and a menu of commands opens under the prompt. It narrows as you type:
 | `/provider anthropic` | switch provider by name (see *Providers* below) |
 | `/providers` | which providers are ready, and which need a key |
 | `/tools` · `/mcp` · `/skills` · `/notes` | what the agent can use and knows |
+| `/mic` | speak a request: the words appear as you speak, Enter puts them in the prompt to read and send (Esc drops them); see [Speak a request](#speak-a-request) |
 | `/skills off NAME` · `/skills on NAME` | switch a skill off without deleting it, or back on (or just say it: "turn off the trip-plan skill") |
 | `/effort` · `/effort high` | how hard a thinking model thinks: pick from a list, or name `none` … `max` (`default`: the model's own); the conversation is kept |
 | `/jobs` · `/jobs stop 1` · `/jobs stop all` | servers the agent started in the background: list them, stop one (and what it started) or all |
@@ -286,6 +287,7 @@ git diff --cached | sak --read-only -q "Reply BLOCK and the reason if this diff 
 | `SAK_AUTO=1` | auto mode for every run, same as `-y` — for a tool that drives `sak` and can't answer prompts |
 | `SAK_ALLOW_HOURS` | how long `sak -c` keeps what you allowed with `a`, `s` or `A` (default 24; 0: always ask again) |
 | `SAK_NASEEM=0` | don't read Naseem's notes, skills and MCP servers |
+| `SAK_MIC_LANGUAGE` | the language `/mic` listens for (`ar`, `en-US` …; default: the Mac's) |
 | `SAK_CONFIG_DIR` | use another folder than `~/.config/sak` (`.env`, `mcp.json`, skills, sessions, set-aside tool output) |
 
 Keys from `.env` files aren't put in the environment, so a shell command the agent runs doesn't inherit them — but a shell command can still read the file, as you could. Keys you `export` in your shell are inherited like any program's environment. Keep keys in `~/.config/sak/.env` rather than a project's `.env`: the agent's file tools reach your project, not your home folder.
@@ -326,6 +328,14 @@ Then give the builder your task ("A test fails in backend/. Fix it."), and press
 - **Options:** `--talk`, `--name NAME` (up to 20 letters, digits, `-`, `_`; a name in the room is refused), `--role TEXT` (`builder` or `reviewer` gives the job above), `--talk-limit N` (messages this agent may send, default 40). Each of them turns talk mode on.
 - **How it works:** the room is `.sak/talk` in the project (git-ignored): one file per message, numbered by sak so two agents can't take one number, a heartbeat file per agent (one silent for 20 seconds has gone), and `talk.md`, the conversation as text. The file tools can't reach it. A session that finds the room empty starts a new conversation and archives the old one; `sak -c --talk` goes on with it. In a room the turn limit is lifted (one request spans the conversation) and Naseem's journal isn't written, since several agents would each rewrite it. A one-off run that ends without its last message sends its final answer as that message.
 - **Agents share the folder:** nothing stops two of them editing the same file. Give each its own part, or let only one edit. From rak.
+
+### Speak a request
+
+`/mic` in a chat listens until you press Enter, showing the words as you speak, then puts them in the prompt for you to read, change and send; it never runs by itself. Esc drops it.
+
+- **The Mac's own speech recognition**: no recorder to install and no API key. On macOS 26 it runs on the Mac (Apple's SpeechAnalyzer); each language's model is downloaded the first time. Arabic and English both work, and `SAK_MIC_LANGUAGE` picks the language (`ar`, `en-US` …; the default is the Mac's). macOS 15 uses the older recognizer, which needs Dictation on (System Settings › Keyboard).
+- **The first time**, macOS asks to let **sak** use speech recognition and the microphone. `/mic` runs as its own small app for that, so the question names sak, not your terminal, and you can turn it off in System Settings › Privacy & Security.
+- Over SSH it says the microphone is on the other computer. From rak, which records with ffmpeg and sends the audio to Groq or OpenAI instead.
 
 ## Safety
 

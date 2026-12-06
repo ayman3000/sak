@@ -1389,3 +1389,40 @@ struct AllowedTests {
         #expect(!ChangePreview.painted("run_shell\n    - x", tool: "run_shell").contains(Style.red.rawValue + "m"))
     }
 }
+
+@Suite struct MicTests {
+    @Test func theLanguageSettingIsALocaleAndTheClosestSupportedOneIsPicked() {
+        #expect(Mic.locale("ar_SA").identifier == "ar-SA" || Mic.locale("ar_SA").identifier == "ar_SA")
+        #expect(Mic.locale("  ").identifier == Locale.current.identifier)
+        let supported = ["en_GB", "en_US", "ar_SA", "fr_FR"].map(Locale.init(identifier:))
+        #expect(Mic.pick(Locale(identifier: "en-GB"), from: supported)?.identifier == "en_GB")
+        #expect(Mic.pick(Locale(identifier: "en"), from: supported)?.identifier == "en_US")
+        #expect(Mic.pick(Locale(identifier: "ar"), from: supported)?.identifier == "ar_SA")
+        #expect(Mic.pick(Locale(identifier: "ar-EG"), from: supported)?.identifier == "ar_SA")
+        #expect(Mic.pick(Locale(identifier: "ar"), from: [Locale(identifier: "en_US")]) == nil)
+    }
+
+    @Test func theWordsAreCleanedAndShownLiveAndJoinedAcrossStretches() {
+        #expect(Mic.clean("\u{200F}اجعل الدالة\n") == "اجعل الدالة")
+        #expect(Mic.liveLine("", width: 80).contains("listening"))
+        let long = String(repeating: "word ", count: 40)
+        let line = Mic.liveLine(long, width: 40)
+        #expect(line.count <= 40 && line.contains("…"))
+        let words = Words()
+        words.add("First, open it.", final: false)
+        words.add("First, open it.", final: true)
+        words.add(" Then", final: false)
+        #expect(words.text == "First, open it. Then")
+        words.add(" Then test it.", final: true)
+        #expect(words.text == "First, open it. Then test it.")
+    }
+
+    @Test func overSSHTheMicIsElsewhereAndTheHelperAnswerIsRead() {
+        #expect(Mic.remoteProblem(["SSH_CONNECTION": "1 2 3 4"]) != nil)
+        #expect(Mic.remoteProblem([:]) == nil)
+        #expect(Mic.outcome(fromHelper: Data(#"{"heard":"hello"}"#.utf8)) == .heard("hello"))
+        #expect(Mic.outcome(fromHelper: Data(#"{"dropped":""}"#.utf8)) == .dropped)
+        #expect(Mic.outcome(fromHelper: Data(#"{"problem":"no mic"}"#.utf8)) == .problem("no mic"))
+        if case .problem = Mic.outcome(fromHelper: Data()) {} else { Issue.record("an empty answer wasn't a problem") }
+    }
+}

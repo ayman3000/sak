@@ -155,6 +155,17 @@ enum Picker {
         return result ?? .cancelled
     }
 
+    /// Waits for Enter or Esc (Ctrl-C and Ctrl-D count as Esc); other keys
+    /// are ignored. For /mic.
+    static func waitForEnterOrEscape() -> Key {
+        guard var saved = rawMode() else { return .escape }
+        defer { tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved) }
+        while true {
+            let key = readKey()
+            if key == .enter || key == .escape { return key }
+        }
+    }
+
     /// Keys one at a time, echo off, no signals (Ctrl-C is a key: cancel).
     /// Returns the settings to put back.
     private static func rawMode() -> termios? {

@@ -4,7 +4,11 @@ import Foundation
 import SwiftAgentKit
 import LLMProviderKit
 
-enum CommandResult { case handled, exit }
+enum CommandResult: Equatable {
+    case handled, exit
+    /// Text for the next prompt, typed in for the person to read and send (/mic).
+    case ready(String)
+}
 
 @MainActor
 struct Commands {
@@ -22,6 +26,7 @@ struct Commands {
         ("/effort [level]", "how hard a thinking model thinks: none to max (no level: pick)"),
         ("/jobs [stop N|all]", "servers started in the background; stop one or all"),
         ("/talk", "who is in this folder's room (with --talk)"),
+        ("/mic", "speak a request; the text lands in the prompt to check before you send it"),
         ("/yes [on|off]", "auto-approve edits and shell commands; off also forgets every \"always\""),
         ("/usage", "tokens and tool calls so far"),
         ("/save [name]", "save this conversation"),
@@ -36,7 +41,7 @@ struct Commands {
     static let known: Set<String> = [
         "/help", "/?", "/model", "/m", "/models", "/provider", "/p", "/providers", "/tools", "/mcp", "/skills",
         "/notes", "/effort", "/jobs", "/talk", "/yes", "/auto", "/usage", "/cost", "/save", "/resume", "/load", "/clear", "/reset", "/new",
-        "/exit", "/quit", "/q",
+        "/exit", "/quit", "/q", "/mic",
     ]
 
     func handle(_ line: String) async -> CommandResult {
@@ -46,6 +51,15 @@ struct Commands {
 
         switch name {
         case "help", "?": showHelp()
+        case "mic":
+            switch await Mic.listen(settings: session.settings, console: console) {
+            case .heard(let text):
+                console.out(console.styled("Heard it. Read it, change it if you like, and press Enter to send.", .dim))
+                return .ready(text)
+            case .nothing: console.out(console.styled("Nothing was heard. /mic again, a little closer to the microphone.", .dim))
+            case .dropped: console.out(console.styled("Dropped.", .dim))
+            case .problem(let why): console.out(console.styled(why, .yellow))
+            }
         case "model", "m": await model(args)
         case "models": await listModels()
         case "provider", "p": await provider(args)
