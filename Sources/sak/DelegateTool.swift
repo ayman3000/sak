@@ -218,7 +218,7 @@ struct DelegateTool: AgentTool {
             } else if isatty(STDIN_FILENO) == 0 {
                 allowed = false
             } else {
-                allowed = Session.ask("[\(label)] \(describe(call))", tool: call.name, server: nil, approvals: approvals) != .no
+                allowed = Session.ask("[\(label)] \(ChangePreview.question(call))", tool: call.name, server: nil, approvals: approvals) != .no
             }
             if allowed { approvals.approve(call: call.id); return nil }
             refused.note(call.name)
