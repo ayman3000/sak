@@ -74,6 +74,8 @@ struct DelegateTool: AgentTool {
     var stats: Stats? = nil
     var gate: Gate? = nil
     var jobs: Jobs? = nil
+    /// A writing helper's edits are the request's, taken back with it (/undo).
+    var undo: UndoJournal? = nil
     var lanes = ActiveLanes()
 
     func execute(parameters: [String: Any]) async throws -> AgentToolResult {
@@ -206,12 +208,12 @@ struct DelegateTool: AgentTool {
         }
         guard let refused else { return child }
         // A writer's edits and commands ask the person, like the main agent's.
-        let approvals = self.approvals
+        let approvals = self.approvals, undo = self.undo
         let needsApproval = Set(tools.filter(\.requiresConfirmation).map(\.name))
         let weak = WeakAgent(child)
         var callbacks = AgentCallbacks()
         callbacks.beforeTool = { call, _ in
-            guard needsApproval.contains(call.name) else { return nil }
+            guard needsApproval.contains(call.name) else { undo?.before(call); return nil }
             let allowed: Bool
             if approvals.isAuto || approvals.isAllowed(tool: call.name, server: nil) {
                 allowed = true
@@ -220,10 +222,14 @@ struct DelegateTool: AgentTool {
             } else {
                 allowed = Session.ask("[\(label)] \(ChangePreview.question(call))", tool: call.name, server: nil, approvals: approvals) != .no
             }
-            if allowed { approvals.approve(call: call.id); return nil }
+            if allowed { approvals.approve(call: call.id); undo?.before(call); return nil }
             refused.note(call.name)
             weak.agent?.requestCancel()
             return .success(toolCallId: call.id, toolName: call.name, result: Session.refusalNote)
+        }
+        callbacks.afterTool = { call, result, _ in
+            if !result.isError { undo?.after(call) }
+            return nil
         }
         callbacks.onToolConfirmation = { call, _ in approvals.takeApproval(call: call.id) }
         try await child.setCallbacks(callbacks)

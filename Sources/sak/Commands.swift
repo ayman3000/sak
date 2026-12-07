@@ -27,6 +27,7 @@ struct Commands {
         ("/jobs [stop N|all]", "servers started in the background; stop one or all"),
         ("/talk", "who is in this folder's room (with --talk)"),
         ("/mic", "speak a request; the text lands in the prompt to check before you send it"),
+        ("/undo", "take back the files the last request changed; again for the one before"),
         ("/yes [on|off]", "auto-approve edits and shell commands; off also forgets every \"always\""),
         ("/usage", "tokens and tool calls so far"),
         ("/save [name]", "save this conversation"),
@@ -41,7 +42,7 @@ struct Commands {
     static let known: Set<String> = [
         "/help", "/?", "/model", "/m", "/models", "/provider", "/p", "/providers", "/tools", "/mcp", "/skills",
         "/notes", "/effort", "/jobs", "/talk", "/yes", "/auto", "/usage", "/cost", "/save", "/resume", "/load", "/clear", "/reset", "/new",
-        "/exit", "/quit", "/q", "/mic",
+        "/exit", "/quit", "/q", "/mic", "/undo",
     ]
 
     func handle(_ line: String) async -> CommandResult {
@@ -70,6 +71,7 @@ struct Commands {
         case "notes": showNotes()
         case "effort": await effort(args)
         case "jobs": await jobs(args)
+        case "undo": undo()
         case "talk":
             if let member = session.options.talk {
                 console.out(console.styled(member.roomLine(), .dim))
@@ -381,6 +383,19 @@ struct Commands {
             console.out("Effort: \(level?.rawValue ?? "the model's default"). The conversation so far is kept.")
         } catch {
             console.out(console.styled("Couldn't change the effort: \(error)", .red))
+        }
+    }
+
+    // MARK: - Undo
+
+    /// Puts back the files the last request changed.
+    private func undo() {
+        guard let report = session.undo.undo() else {
+            console.out(console.styled("Nothing to undo: no request has changed a file in this chat.", .dim))
+            return
+        }
+        for (line, style) in UndoJournal.lines(report, cwd: session.cwd) {
+            console.out(style.map { console.styled(line, $0) } ?? line)
         }
     }
 

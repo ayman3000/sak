@@ -1426,3 +1426,146 @@ struct AllowedTests {
         if case .problem = Mic.outcome(fromHelper: Data()) {} else { Issue.record("an empty answer wasn't a problem") }
     }
 }
+
+struct UndoTests {
+    private func folder(_ name: String) -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sak-undo-\(name)-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func call(_ tool: String, _ path: String) -> AgentToolCall {
+        AgentToolCall(id: UUID().uuidString, name: tool, parameters: ["path": AnyCodable(path)])
+    }
+
+    /// What a file tool does: kept before, written, noted after.
+    private func write(_ journal: UndoJournal, _ path: String, _ text: String) throws {
+        let c = call("write_file", path)
+        journal.before(c)
+        try text.write(to: UndoJournal.resolve(path, cwd: journal.cwd), atomically: true, encoding: .utf8)
+        journal.after(c)
+    }
+
+    private func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
+
+    @Test func undoPutsBackTheLastRequestsFilesThenTheOneBefore() throws {
+        let dir = folder("steps")
+        let a = dir.appendingPathComponent("a.txt"), b = dir.appendingPathComponent("b.txt")
+        try "one".write(to: a, atomically: true, encoding: .utf8)
+        let journal = UndoJournal(cwd: dir)
+
+        journal.begin("first change")
+        try write(journal, "a.txt", "two")
+        journal.begin("second change")
+        try write(journal, "a.txt", "three")
+        try write(journal, "a.txt", "four")      // the same file twice: kept once
+        try write(journal, "b.txt", "new")       // made by the request
+
+        let second = try #require(journal.undo())
+        #expect(second.label == "second change")
+        #expect(second.restored == [a])
+        #expect(second.removed == [b])
+        #expect(read(a) == "two")
+        #expect(!FileManager.default.fileExists(atPath: b.path))
+
+        let first = try #require(journal.undo())
+        #expect(first.label == "first change")
+        #expect(read(a) == "one")
+        #expect(journal.undo() == nil)
+        #expect(journal.isEmpty)
+    }
+
+    @Test func aFileChangedSinceIsLeftAloneAndCommandsAreCounted() throws {
+        let dir = folder("since")
+        let a = dir.appendingPathComponent("a.txt")
+        try "one".write(to: a, atomically: true, encoding: .utf8)
+        let journal = UndoJournal(cwd: dir)
+        journal.begin("change a")
+        try write(journal, "a.txt", "two")
+        journal.after(AgentToolCall(id: "s", name: "run_shell", parameters: ["command": AnyCodable("make")]))
+        try "mine".write(to: a, atomically: true, encoding: .utf8)   // the person edits it
+
+        let report = try #require(journal.undo())
+        #expect(report.skipped == [a])
+        #expect(report.restored.isEmpty)
+        #expect(report.commands == 1)
+        #expect(read(a) == "mine")
+        let lines = UndoJournal.lines(report, cwd: dir).map(\.0)
+        #expect(lines.contains("  left alone, changed since: a.txt"))
+        #expect(lines.contains("  It also ran 1 command: what they changed stays."))
+    }
+
+    @Test func requestsThatChangedNothingAreSkippedAndAFailedWriteIsNotUndone() throws {
+        let dir = folder("empty")
+        let a = dir.appendingPathComponent("a.txt")
+        try "one".write(to: a, atomically: true, encoding: .utf8)
+        let journal = UndoJournal(cwd: dir)
+        journal.begin("change a")
+        try write(journal, "a.txt", "two")
+        journal.begin("just a question")
+        journal.begin("a refused edit")
+        journal.before(call("edit_file", "a.txt"))   // approved, then the tool failed
+        journal.after(AgentToolCall(id: "r", name: "read_file", parameters: ["path": AnyCodable("a.txt")]))
+
+        // The failed edit's step changed nothing: /undo reports no file.
+        let failed = try #require(journal.undo())
+        #expect(failed.label == "a refused edit")
+        #expect(failed.touchedNoFile)
+        // The question left no step; the next /undo reaches the real change.
+        let real = try #require(journal.undo())
+        #expect(real.label == "change a")
+        #expect(read(a) == "one")
+    }
+
+    @Test func theModelIsToldOnceWhatUndoPutBack() throws {
+        let dir = folder("told")
+        let journal = UndoJournal(cwd: dir)
+        journal.begin("make notes")
+        try write(journal, "notes.md", "hi")
+        #expect(journal.told("next") == "next")
+        _ = journal.undo()
+        let told = journal.told("next")
+        #expect(told.hasPrefix("(The person ran /undo on the request \"make notes\". These files it made were removed: notes.md."))
+        #expect(told.hasSuffix("Read files again before changing them.)\n\nnext"))
+        #expect(journal.told("again") == "again")
+    }
+
+    @Test func pathsResolveInTheProject() {
+        let cwd = URL(fileURLWithPath: "/p/proj")
+        #expect(UndoJournal.resolve("src/a.swift", cwd: cwd).path == "/p/proj/src/a.swift")
+        #expect(UndoJournal.resolve("./src/../b.swift", cwd: cwd).path == "/p/proj/b.swift")
+        #expect(UndoJournal.resolve("/etc/hosts", cwd: cwd).path == "/etc/hosts")
+        #expect(UndoJournal.shown(URL(fileURLWithPath: "/p/proj/src/a.swift"), cwd: cwd) == "src/a.swift")
+        #expect(UndoJournal.shown(URL(fileURLWithPath: "/p/other.swift"), cwd: cwd) == "/p/other.swift")
+    }
+
+    @Test func aNewFileInAFolderUnderPrivateIsNamedTheSameBeforeAndAfter() throws {
+        // /tmp is /private/tmp; Apple's standardizedFileURL drops "/private"
+        // only once the file exists (2026-12-07).
+        let dir = URL(fileURLWithPath: "/private/tmp/sak-undo-private-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let journal = UndoJournal(cwd: dir)
+        journal.begin("make it")
+        try write(journal, "new.txt", "x")
+        try "mine".write(to: dir.appendingPathComponent("new.txt"), atomically: true, encoding: .utf8)
+        // The write was noted after, so a change since is seen and kept.
+        let report = try #require(journal.undo())
+        #expect(UndoJournal.lines(report, cwd: dir).map(\.0).contains("  left alone, changed since: new.txt"))
+    }
+
+    @Test func onlyTwentyStepsAreKept() throws {
+        let dir = folder("twenty")
+        let journal = UndoJournal(cwd: dir)
+        for i in 0..<25 {
+            journal.begin("step \(i)")
+            try write(journal, "f\(i).txt", "x")
+        }
+        var labels: [String] = []
+        while let r = journal.undo() { labels.append(r.label) }
+        #expect(labels.count == UndoJournal.maxSteps)
+        #expect(labels.last == "step 5")
+    }
+}

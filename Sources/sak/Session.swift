@@ -226,6 +226,8 @@ final class Session {
     let todo = TodoList()
     /// Servers run_shell left running in the background (/jobs).
     let jobs = Jobs()
+    /// The files each request wrote, as they were before it (/undo).
+    let undo: UndoJournal
     /// The `## Gate` command from naseem/rules.md, when there is one.
     let gate: Gate?
     /// A builder in talk mode that worked but sent nothing for review is
@@ -248,13 +250,14 @@ final class Session {
         self.choice = choice
         self.options = options
         self.context = ProjectContext(projectDirectory: cwd, settings: settings)
+        self.undo = UndoJournal(cwd: cwd)
         self.gate = options.readOnly ? nil : Gate.load(projectDirectory: cwd)
         self.reviewCheck = options.talk.flatMap(ReviewCheck.init)
         self.artifacts = Compactor.artifactStore(for: cwd)
         self.mcp = options.noMCP ? MCPServers.Connected() : await MCPServers.connect(projectDirectory: cwd, readOnly: options.readOnly, withNaseem: settings["SAK_NASEEM"] != "0",
                                             trustedProject: options.trustedProject)
         (self.agent, self.provider, self.window) = try await Self.makeAgent(settings: settings, cwd: cwd, choice: choice, options: options,
-                                                               context: context, stats: stats, approvals: approvals, todo: todo, jobs: jobs, gate: gate, artifacts: artifacts, mcp: mcp)
+                                                               context: context, stats: stats, approvals: approvals, todo: todo, jobs: jobs, undo: undo, gate: gate, artifacts: artifacts, mcp: mcp)
         self.tools = await agent.registeredTools()
     }
 
@@ -264,7 +267,7 @@ final class Session {
     func switchTo(_ newChoice: ModelChoice) async throws {
         let history = agent.conversation.allMessages().filter { $0.role != .system }
         let (newAgent, newProvider, newWindow) = try await Self.makeAgent(settings: settings, cwd: cwd, choice: newChoice, options: options,
-                                                               context: context, stats: stats, approvals: approvals, todo: todo, jobs: jobs, gate: gate, artifacts: artifacts, mcp: mcp)
+                                                               context: context, stats: stats, approvals: approvals, todo: todo, jobs: jobs, undo: undo, gate: gate, artifacts: artifacts, mcp: mcp)
         newAgent.conversation.replaceNonSystemMessages(history)
         agent = newAgent
         provider = newProvider
@@ -311,6 +314,7 @@ final class Session {
         stats.beginRequest()
         todo.beginRequest()
         gate?.beginRequest()
+        undo.begin(prompt)
         stats.streamed("\n")
         let agent = self.agent
         let stats = self.stats
@@ -318,6 +322,7 @@ final class Session {
         let gate = self.gate
         let reviewCheck = self.reviewCheck
         let console = self.console
+        let told = undo.told(prompt)
         // Markdown becomes bold/code/bullets on a terminal; raw everywhere else.
         let renderer = Console.stdoutColor && stream ? SharedRenderer() : nil
         @Sendable func emit(_ text: String) {
@@ -333,7 +338,8 @@ final class Session {
         // the agent's flag alone is only checked between steps.
         let consumer = Task { () -> (String, Error?) in
             var response = ""
-            var next: String? = prompt
+            // The model wrote the files /undo put back: it's told first.
+            var next: String? = told
             do {
                 while let message = next {
                     next = nil
@@ -437,7 +443,8 @@ final class Session {
     // MARK: - Building the agent
 
     private static func makeAgent(settings: Settings, cwd: URL, choice: ModelChoice, options: SessionOptions,
-                                  context: ProjectContext, stats: Stats, approvals: Approvals, todo: TodoList, jobs: Jobs, gate: Gate?,
+                                  context: ProjectContext, stats: Stats, approvals: Approvals, todo: TodoList, jobs: Jobs,
+                                  undo: UndoJournal, gate: Gate?,
                                   artifacts: any ArtifactStore,
                                   mcp: MCPServers.Connected) async throws
         -> (Agent, any LLMProvider, (tokens: Int, source: ModelWindows.Source)) {
@@ -449,6 +456,7 @@ final class Session {
         delegate.stats = stats
         delegate.gate = gate
         delegate.jobs = jobs
+        delegate.undo = undo
         let tools = Self.only(options.tools, from: makeTools(settings: settings, cwd: cwd, readOnly: options.readOnly, checkOnly: options.checkOnly, todo: todo)
                               + [delegate] + mcp.tools)
             .map { tool -> any AgentTool in
@@ -514,7 +522,7 @@ final class Session {
         // is a failed tool call, and the engine's repair step then tells the
         // model to "fix these errors": it retried the refused change on the
         // next message (2026-11-10).
-        callbacks.beforeTool = { call, _ in
+        let approvalStep: @Sendable (AgentToolCall) async -> AgentToolResult? = { call in
             stats.flushStream()   // what the model said before this call, shown before it
             guard needsApproval.contains(call.name), !approvals.isAuto else { return nil }
             let server = serverOf[call.name]
@@ -545,6 +553,16 @@ final class Session {
                 return refuse(Self.refusalNote)
             }
             approvals.approve(call: call.id)
+            return nil
+        }
+        // A file a call may now change is kept first, for /undo.
+        callbacks.beforeTool = { call, _ in
+            let refused = await approvalStep(call)
+            if refused == nil { undo.before(call) }
+            return refused
+        }
+        callbacks.afterTool = { call, result, _ in
+            if !result.isError { undo.after(call) }
             return nil
         }
         // The engine's gate comes after beforeTool: it passes only what the
